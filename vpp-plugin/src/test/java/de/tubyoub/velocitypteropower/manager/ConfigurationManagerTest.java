@@ -17,6 +17,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings.Mode.*;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
 
@@ -209,5 +210,65 @@ class ConfigurationManagerTest {
         assertThat(manager.isResourcePrefetchEnabled()).isTrue();
         // The bundled placeholder server id is ignored
         assertThat(manager.getServerInfoMap()).doesNotContainKey("example");
+    }
+
+    private void writeCoordinator(String section) throws Exception {
+        write("""
+                fileversion: 17
+                pterodactyl:
+                  url: "https://panel.example/"
+                  apiKey: "ptlc_abc"
+                servers:
+                  survival:
+                    id: "abcd1234"
+                """ + section);
+    }
+
+    @Test
+    void missingCoordinatorSectionIsDisabled() throws Exception {
+        writeCoordinator("");
+        manager.loadConfig();
+        assertThat(manager.getPowerCoordinatorSettings().mode()).isEqualTo(DISABLED);
+    }
+
+    @Test
+    void explicitCoordinatorOptOutIsDisabled() throws Exception {
+        writeCoordinator("powerCoordinator:\n  enabled: false\n");
+        manager.loadConfig();
+        assertThat(manager.getPowerCoordinatorSettings().mode()).isEqualTo(DISABLED);
+    }
+
+    @Test
+    void malformedCoordinatorSectionIsInvalid() throws Exception {
+        writeCoordinator("powerCoordinator: broken\n");
+        manager.loadConfig();
+        assertThat(manager.getPowerCoordinatorSettings().mode()).isEqualTo(INVALID);
+    }
+
+    @Test
+    void nonBooleanCoordinatorFlagIsInvalid() throws Exception {
+        writeCoordinator("powerCoordinator:\n  enabled: \"false\"\n");
+        manager.loadConfig();
+        assertThat(manager.getPowerCoordinatorSettings().mode()).isEqualTo(INVALID);
+    }
+
+    @Test
+    void enabledCoordinatorWithoutMappingIsInvalid() throws Exception {
+        writeCoordinator("powerCoordinator:\n  enabled: true\n  url: \"http://localhost:12345\"\n");
+        manager.loadConfig();
+        assertThat(manager.getPowerCoordinatorSettings().mode()).isEqualTo(INVALID);
+    }
+
+    @Test
+    void reloadDistinguishesInvalidConfigurationFromOptOut() throws Exception {
+        writeCoordinator("powerCoordinator:\n  enabled: false\n");
+        manager.loadConfig();
+        assertThat(manager.getPowerCoordinatorSettings().mode()).isEqualTo(DISABLED);
+        writeCoordinator("powerCoordinator:\n  enabled: true\n  serverUuids:\n    survival: abcd1234\n");
+        manager.loadConfig();
+        assertThat(manager.getPowerCoordinatorSettings().mode()).isEqualTo(INVALID);
+        writeCoordinator("powerCoordinator:\n  enabled: false\n");
+        manager.loadConfig();
+        assertThat(manager.getPowerCoordinatorSettings().mode()).isEqualTo(DISABLED);
     }
 }

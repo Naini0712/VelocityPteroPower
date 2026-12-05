@@ -1,8 +1,12 @@
 package de.tubyoub.velocitypteropower.handler;
 
 import com.velocitypowered.api.event.Subscribe;
+import com.velocitypowered.api.event.EventTask;
 import com.velocitypowered.api.event.player.ServerPreConnectEvent;
+import com.velocitypowered.api.event.connection.PostLoginEvent;
+import com.velocitypowered.api.event.connection.DisconnectEvent;
 import com.velocitypowered.api.network.ProtocolState;
+import com.velocitypowered.api.network.ProtocolVersion;
 import com.velocitypowered.api.proxy.Player;
 import com.velocitypowered.api.proxy.ProxyServer;
 import com.velocitypowered.api.proxy.ConnectionRequestBuilder;
@@ -15,6 +19,8 @@ import de.tubyoub.velocitypteropower.manager.MessageKey;
 import de.tubyoub.velocitypteropower.manager.MessagesManager;
 import de.tubyoub.velocitypteropower.model.PteroServerInfo;
 import de.tubyoub.velocitypteropower.service.LimboReason;
+import de.tubyoub.velocitypteropower.service.AdmissionEventTask;
+import de.tubyoub.velocitypteropower.service.AdmissionGate;
 import de.tubyoub.velocitypteropower.util.RateLimitTracker;
 import net.kyori.adventure.text.Component;
 import net.kyori.adventure.text.logger.slf4j.ComponentLogger;
@@ -42,13 +48,16 @@ public class PlayerConnectionHandler {
 
   private static final class PendingConnect {
     final String serverName;
+    final Player owner;
     int retryCount;
     volatile boolean cancelled;
+    volatile boolean transferRequested;
     final long transferStartedAt;
     int softRequeueCount;
     final boolean fromStartupWait;
 
-    PendingConnect(String serverName, boolean fromStartupWait) {
+    PendingConnect(Player owner, String serverName, boolean fromStartupWait) {
+      this.owner = owner;
       this.serverName = serverName;
       this.fromStartupWait = fromStartupWait;
       this.transferStartedAt = System.currentTimeMillis();
@@ -59,6 +68,8 @@ public class PlayerConnectionHandler {
   private final VelocityPteroPower plugin;
   private final ComponentLogger logger;
   private final ConfigurationManager configurationManager;
+  private final de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings startupPowerSettings;
+  private final de.tubyoub.velocitypteropower.service.AdmissionGate admissionGate;
   private final MessagesManager messagesManager;
   private final PanelAPIClient apiClient;
   private final RateLimitTracker rateLimitTracker;
@@ -78,11 +89,270 @@ public class PlayerConnectionHandler {
   private final Set<String> joinedSinceColdStart = ConcurrentHashMap.newKeySet();
   private final Map<UUID, String> autoConnectTargets = new ConcurrentHashMap<>();
 
+  /**
+   * A dispatch claim must survive disconnect until its backend outcome is known.
+   * Never remove an old session's claim merely because the UUID reconnects.
+   */
+  private record CoordinatedDispatch(Player owner, String target, AdmissionGate.Dispatch claim,
+      java.util.concurrent.atomic.AtomicBoolean startedOrSettled) {
+    CoordinatedDispatch(Player owner, String target, AdmissionGate.Dispatch claim) {
+      this(owner, target, claim, new java.util.concurrent.atomic.AtomicBoolean());
+    }
+  }
+
+  private final Map<UUID, CoordinatedDispatch> coordinatedDispatches = new ConcurrentHashMap<>();
+
+  private boolean trackCoordinatedDispatch(Player player, String target, AdmissionGate.Dispatch claim) {
+    if (player == null || target == null || claim == null || !hasVirtualPostLoginAdmission(player)) {
+      return false;
+    }
+    return coordinatedDispatches.putIfAbsent(player.getUniqueId(),
+        new CoordinatedDispatch(player, target, claim)) == null;
+  }
+
+  /**
+   * Atomically mark the exact tracked attempt as started before initiating a
+   * backend connection. A failed mark must never initiate that connection.
+   */
+  private boolean markCoordinatedDispatchStarted(Player player, String target) {
+    if (player == null || target == null || !hasVirtualPostLoginAdmission(player)) return false;
+    CoordinatedDispatch tracked = coordinatedDispatches.get(player.getUniqueId());
+    return tracked != null && tracked.owner() == player
+        && tracked.target().equalsIgnoreCase(target)
+        && tracked.startedOrSettled().compareAndSet(false, true);
+  }
+
+  /**
+   * A backend connection may be initiated only after an exact tracked dispatch
+   * has atomically entered its started state. The caller must invoke the
+   * connection operation immediately after a successful return, without any
+   * intervening asynchronous wait. This does not itself initiate a connection.
+   */
+  private boolean authorizeTrackedConnectionStart(Player player, RegisteredServer backend) {
+    if (player == null || backend == null || !player.isActive()) return false;
+    String target = backend.getServerInfo().getName();
+    if (proxyServer.getServer(target).orElse(null) != backend) return false;
+    return markCoordinatedDispatchStarted(player, target);
+  }
+
+  /**
+   * Register a claimed dispatch, or settle it once it is certain no connection
+   * was started. Never discard an untracked claim without finishing it.
+   * The caller must not invoke this after a connection attempt may have begun.
+   */
+  private boolean trackOrFinishUndispatched(Player player, String target,
+      AdmissionGate.Dispatch claim) {
+    if (trackCoordinatedDispatch(player, target, claim)) return true;
+    if (claim != null) {
+      try {
+        claim.finish().whenComplete((released, failure) -> {
+          if (failure != null || !Boolean.TRUE.equals(released)) {
+            logger.warn("Undispatched admission release was not confirmed for {}",
+                player == null ? "unknown player" : player.getUniqueId());
+          }
+        });
+      } catch (RuntimeException failure) {
+        logger.warn("Undispatched admission release failed: {}", failure.toString());
+      }
+    }
+    return false;
+  }
+
+  /**
+   * Settle an already-tracked dispatch only when the caller has definitive
+   * evidence that no backend connection was initiated or remains in flight.
+   * Disconnect alone is not sufficient evidence.
+   */
+  private boolean settleUnstartedCoordinatedDispatch(Player player, String target) {
+    if (player == null || target == null) return false;
+    UUID id = player.getUniqueId();
+    CoordinatedDispatch tracked = coordinatedDispatches.get(id);
+    if (tracked == null || tracked.owner() != player
+        || !tracked.target().equalsIgnoreCase(target)) return false;
+    if (!tracked.startedOrSettled().compareAndSet(false, true)) return false;
+    if (!coordinatedDispatches.remove(id, tracked)) return false;
+    try {
+      tracked.claim().finish().whenComplete((released, failure) -> {
+        if (failure != null || !Boolean.TRUE.equals(released)) {
+          logger.warn("Unstarted admission dispatch release was not confirmed for {}", id);
+        }
+      });
+    } catch (RuntimeException failure) {
+      logger.warn("Unstarted admission dispatch release failed for {}: {}",
+          id, failure.toString());
+    }
+    return true;
+  }
+
+  /**
+   * Finish a started dispatch only after the connection attempt has completed
+   * with a definitive failure and cannot subsequently reach the backend.
+   * A timeout, disconnect, or unknown callback outcome is NOT sufficient proof.
+   * Callers must not use this for attempts that may still be in flight.
+   */
+  private boolean settleDefinitivelyFailedCoordinatedDispatch(Player player, String target) {
+    if (player == null || target == null) return false;
+    UUID id = player.getUniqueId();
+    CoordinatedDispatch tracked = coordinatedDispatches.get(id);
+    if (tracked == null || tracked.owner() != player
+        || !tracked.target().equalsIgnoreCase(target)
+        || !tracked.startedOrSettled().get()) return false;
+    if (!coordinatedDispatches.remove(id, tracked)) return false;
+    try {
+      tracked.claim().finish().whenComplete((released, failure) -> {
+        if (failure != null || !Boolean.TRUE.equals(released)) {
+          logger.warn("Failed backend dispatch release was not confirmed for {}", id);
+        }
+      });
+    } catch (RuntimeException failure) {
+      logger.warn("Failed backend dispatch release failed for {}: {}", id, failure.toString());
+    }
+    return true;
+  }
+
+  /**
+   * Observe an asynchronous connect callback without treating it as proof of
+   * terminal failure. Exceptions, null results and non-success statuses can
+   * still be followed by retries or delayed post-connect events. Only the
+   * post-connect event or a separately proven terminal failure may release.
+   */
+  private boolean observeCoordinatedConnectionOutcome(Player player, String target,
+      ConnectionRequestBuilder.Result result, Throwable failure) {
+    if (player == null || target == null) return false;
+    CoordinatedDispatch tracked = coordinatedDispatches.get(player.getUniqueId());
+    if (tracked == null || tracked.owner() != player
+        || !tracked.target().equalsIgnoreCase(target)
+        || !tracked.startedOrSettled().get()) return false;
+    if (failure != null || result == null) {
+      logger.debug("Coordinated connection outcome remains uncertain for {}", player.getUniqueId());
+      return true;
+    }
+    logger.debug("Coordinated connection callback for {} -> {}: {}",
+        player.getUniqueId(), target, result.getStatus());
+    return true;
+  }
+
+  /**
+   * Only a confirmed join of the exact player and backend can finish a claim.
+   * A disconnect alone is not proof that a pending connection cannot arrive.
+   */
+  private void confirmCoordinatedDispatch(Player player, String target) {
+    if (player == null || target == null) return;
+    UUID id = player.getUniqueId();
+    CoordinatedDispatch tracked = coordinatedDispatches.get(id);
+    if (tracked == null || tracked.owner() != player || !tracked.target().equalsIgnoreCase(target)
+        || proxyServer.getPlayer(id).orElse(null) != player) return;
+    if (!coordinatedDispatches.remove(id, tracked)) return;
+    tracked.claim().finish().whenComplete((released, failure) -> {
+      if (failure != null || !Boolean.TRUE.equals(released)) {
+        logger.warn("Confirmed backend join but admission release was not confirmed for {}", id);
+      }
+    });
+  }
+
+  // Track admission by connection identity, not merely by account UUID.
+  private final Map<UUID, Player> postLoginPlayers = new ConcurrentHashMap<>();
+
+  @Subscribe
+  public void onVirtualPostLogin(PostLoginEvent event) {
+    Player player = event.getPlayer();
+    boolean coordinated = startupPowerSettings != null
+        && startupPowerSettings.mode()
+            == de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings.Mode.ENABLED;
+    if ((coordinated || configurationManager.isVirtualLimboInitialLoginEnabled())
+        && player.isActive()) {
+      postLoginPlayers.put(player.getUniqueId(), player);
+      if (!player.isActive()) {
+        forgetVirtualAdmission(player);
+      }
+    }
+  }
+
+  @Subscribe
+  public void onVirtualDisconnect(DisconnectEvent event) {
+    Player player = event.getPlayer();
+    forgetVirtualAdmission(player);
+    cancelDisconnectedAdmission(player);
+  }
+
+  private void cancelDisconnectedAdmission(Player player) {
+    if (admissionGate == null || startupPowerSettings == null
+        || startupPowerSettings.mode()
+            != de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings.Mode.ENABLED) {
+      return;
+    }
+    UUID playerId = player.getUniqueId();
+    try {
+      // Exact connection identity protects a replacement session. A claimed
+      // dispatch remains reserved until its own completion is confirmed.
+      admissionGate.cancel(playerId, player).whenComplete((released, failure) -> {
+        if (failure != null || !Boolean.TRUE.equals(released)) {
+          logger.warn("Admission cleanup not confirmed for {}", playerId);
+        }
+      });
+    } catch (RuntimeException failure) {
+      logger.warn("Admission cancellation failed for {}: {}", playerId, failure.toString());
+    }
+  }
+
+  private void forgetVirtualAdmission(Player player) {
+    postLoginPlayers.computeIfPresent(player.getUniqueId(),
+        (id, admitted) -> admitted == player ? null : admitted);
+  }
+
+  private boolean hasVirtualPostLoginAdmission(Player player) {
+    return player.isActive()
+        && postLoginPlayers.get(player.getUniqueId()) == player
+        && proxyServer.getPlayer(player.getUniqueId()).orElse(null) == player;
+  }
+
+  /** Eligibility only; the caller must still complete all offline-target admission checks. */
+  private boolean isInitialVirtualHoldingEligible(ServerPreConnectEvent event, Player player) {
+    if (!configurationManager.isVirtualLimboInitialLoginEnabled()
+        || virtualLimbo == null
+        || event.getPlayer() != player
+        || !hasVirtualPostLoginAdmission(player)
+        || event.getPreviousServer() != null
+        || player.getCurrentServer().isPresent()
+        || !event.getResult().isAllowed()
+        || event.getResult().getServer().filter(event.getOriginalServer()::equals).isEmpty()) {
+      return false;
+    }
+    var version = player.getProtocolVersion();
+    if (version == null || !version.isSupported()) return false;
+    var state = player.getProtocolState();
+    return version.compareTo(ProtocolVersion.MINECRAFT_1_20_2) < 0
+        ? state == ProtocolState.PLAY
+        : state == ProtocolState.CONFIGURATION;
+  }
+
+  // Optional integration: null preserves the original physical holding behavior.
+  private volatile de.tubyoub.velocitypteropower.service.VirtualLimboCoordinator virtualLimbo;
+
+  public void setVirtualLimboCoordinator(
+      de.tubyoub.velocitypteropower.service.VirtualLimboCoordinator coordinator) {
+    this.virtualLimbo = coordinator;
+  }
+
+  private boolean hasVirtualWaiter(UUID playerId, String target) {
+    var coordinator = virtualLimbo;
+    return coordinator != null && coordinator.isWaitingFor(playerId, target);
+  }
+
+
   public PlayerConnectionHandler(ProxyServer proxyServer, VelocityPteroPower plugin) {
+    this(proxyServer, plugin, null, plugin.getConfigurationManager().getPowerCoordinatorSettings());
+  }
+
+  public PlayerConnectionHandler(ProxyServer proxyServer, VelocityPteroPower plugin,
+      de.tubyoub.velocitypteropower.service.AdmissionGate admissionGate,
+      de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings startupPowerSettings) {
     this.proxyServer = proxyServer;
     this.plugin = plugin;
     this.logger = plugin.getFilteredLogger();
     this.configurationManager = plugin.getConfigurationManager();
+    this.startupPowerSettings = startupPowerSettings;
+    this.admissionGate = admissionGate;
     this.messagesManager = plugin.getMessagesManager();
     this.apiClient = plugin.getApiClient();
     this.rateLimitTracker = plugin.getRateLimitTracker();
@@ -121,7 +391,44 @@ public class PlayerConnectionHandler {
    * Cancels any pending connect retries and removes the player from waiting lists.
    * Called on player disconnect.
    */
+  public void cancelPendingConnect(Player player) {
+    UUID playerId = player.getUniqueId();
+    Player registered = proxyServer.getPlayer(playerId).orElse(null);
+    if (registered != null && registered != player) return;
+    var coordinator = virtualLimbo;
+    if (coordinator != null) {
+      var session = coordinator.find(playerId).orElse(null);
+      if (session != null && coordinator.find(player)
+          .filter(owned -> owned.ticket().equals(session.ticket())).isEmpty()) return;
+      if (session != null) {
+        try {
+          if (!coordinator.cancel(session.ticket())) return;
+        } catch (RuntimeException failure) {
+          logger.warn("Virtual holding cleanup failed for {}: {}", playerId, failure.toString());
+        }
+      }
+      if (coordinator.find(playerId).isPresent()) return;
+    }
+    registered = proxyServer.getPlayer(playerId).orElse(null);
+    if (registered != null && registered != player) return;
+    clearPendingConnectState(playerId);
+  }
+
   public void cancelPendingConnect(UUID playerId) {
+    var coordinator = virtualLimbo;
+    if (coordinator != null) {
+      coordinator.find(playerId).ifPresent(session -> {
+        try {
+          coordinator.cancel(session.ticket());
+        } catch (RuntimeException failure) {
+          logger.warn("Virtual holding cleanup failed for {}: {}", playerId, failure.toString());
+        }
+      });
+    }
+    clearPendingConnectState(playerId);
+  }
+
+  private void clearPendingConnectState(UUID playerId) {
     softRequeueAttempts.remove(playerId);
     PendingConnect pending = pendingConnects.remove(playerId);
     if (pending != null) {
@@ -139,6 +446,8 @@ public class PlayerConnectionHandler {
 
   /** Resume a persisted wait after reconnect, if any. */
   public void tryResumePersistentQueue(Player player) {
+    if (startupPowerSettings != null && startupPowerSettings.mode()
+        != de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings.Mode.DISABLED) return;
     if (!configurationManager.isPersistentQueueEnabled() || plugin.getPersistentQueueService() == null) {
       return;
     }
@@ -179,10 +488,129 @@ public class PlayerConnectionHandler {
   }
 
   @Subscribe(priority = 10)
+  public EventTask onServerPreConnectEvent(ServerPreConnectEvent event) {
+    if (startupPowerSettings != null && startupPowerSettings.mode()
+        != de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings.Mode.DISABLED) {
+      // Keep the activation guard until reservation completion is wired.
+      onServerPreConnect(event);
+      return null;
+    }
+    onServerPreConnect(event);
+    return null;
+  }
+
+  /**
+   * Prepare a fail-closed asynchronous admission event for the original route.
+   * The caller must own the full reservation lifecycle before using this task.
+   * Until then the subscribed event retains its activation guard.
+   */
+  private EventTask prepareAdmissionEvent(ServerPreConnectEvent event,
+      java.util.function.Consumer<AdmissionGate.Result> completion) {
+    Player player = event.getPlayer();
+    RegisteredServer target = event.getOriginalServer();
+    boolean originalRouteAllowed = event.getResult().isAllowed()
+        && event.getResult().getServer().filter(target::equals).isPresent();
+    event.setResult(ServerPreConnectEvent.ServerResult.denied());
+    if (!originalRouteAllowed || admissionGate == null || startupPowerSettings == null
+        || startupPowerSettings.mode()
+            != de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings.Mode.ENABLED
+        || !hasVirtualPostLoginAdmission(player)) {
+      return null;
+    }
+    return AdmissionEventTask.acquire(admissionGate, startupPowerSettings,
+        player.getUniqueId(), player, target.getServerInfo().getName(), result -> {
+          // Disconnect may have cancelled before the registry entry existed.
+          // Recheck after acquisition and let the event bridge cancel this exact
+          // attempt before resuming the denied event.
+          if (!hasVirtualPostLoginAdmission(player)) {
+            throw new IllegalStateException("Player session ended during admission");
+          }
+          completion.accept(result);
+        });
+  }
+
+  /**
+   * Revalidate an asynchronous result before handing it to the connection lifecycle.
+   * This is an eligibility check only, not permission to dispatch a connection.
+   */
+  private boolean isAdmissionResultEligible(ServerPreConnectEvent event,
+      AdmissionGate.Result result) {
+    Player player = event.getPlayer();
+    return admissionGate != null
+        && result != null
+        && result.decision() == AdmissionGate.Decision.RESERVED
+        && !event.getResult().isAllowed()
+        && hasVirtualPostLoginAdmission(player)
+        && admissionGate.isCurrentReservation(player.getUniqueId(), player, result);
+  }
+
+  /**
+   * Claim a single dispatch for the exact admitted target. The caller must
+   * retain the returned handle until backend arrival or definitive failure.
+   * This helper does not authorize the event or initiate a connection.
+   */
+  private java.util.Optional<AdmissionGate.Dispatch> claimAdmissionDispatch(
+      ServerPreConnectEvent event, AdmissionGate.Result result) {
+    if (!isAdmissionResultEligible(event, result) || result.entry() == null
+        || startupPowerSettings == null
+        || startupPowerSettings.mode()
+            != de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings.Mode.ENABLED) {
+      return java.util.Optional.empty();
+    }
+    String alias = event.getOriginalServer().getServerInfo().getName();
+    try {
+      if (startupPowerSettings.serverUuid(alias)
+          .filter(result.entry().server()::equals).isEmpty()) {
+        return java.util.Optional.empty();
+      }
+    } catch (IllegalArgumentException invalidAlias) {
+      return java.util.Optional.empty();
+    }
+    Player player = event.getPlayer();
+    return admissionGate.claimDispatch(player.getUniqueId(), player, result);
+  }
+
+  /**
+   * Bind the reserved admission to exactly one tracked dispatch before any
+   * backend connection is initiated. This is not a connection authorization.
+   * The caller must use AdmissionEventTask's exact-attempt cleanup if this
+   * method throws before a dispatch has been claimed.
+   */
+  private AdmissionGate.Dispatch claimAndTrackAdmissionDispatch(
+      ServerPreConnectEvent event, AdmissionGate.Result result) {
+    AdmissionGate.Dispatch claim = claimAdmissionDispatch(event, result)
+        .orElseThrow(() -> new IllegalStateException(
+            "Admission reservation is not eligible for dispatch"));
+    Player player = event.getPlayer();
+    if (!trackOrFinishUndispatched(player,
+        event.getOriginalServer().getServerInfo().getName(), claim)) {
+      throw new IllegalStateException("Admission dispatch tracking was rejected");
+    }
+    return claim;
+  }
+
+  // Retain the synchronous entry point for legacy callers and existing tests.
   public void onServerPreConnect(ServerPreConnectEvent event) {
     Player player = event.getPlayer();
     RegisteredServer targetServer = event.getOriginalServer();
     String serverName = targetServer.getServerInfo().getName();
+
+    // Until every connection path is coordinated, never silently fall back to
+    // unreserved backend connections when coordination was requested.
+    if (startupPowerSettings != null && startupPowerSettings.mode()
+        != de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings.Mode.DISABLED) {
+      event.setResult(ServerPreConnectEvent.ServerResult.denied());
+      player.sendMessage(Component.text("Power coordination is not ready for connections."));
+      return;
+    }
+
+    // Experimental initial waiting must respect an earlier listener's denial or reroute.
+    if (configurationManager.isVirtualLimboInitialLoginEnabled()
+        && event.getPreviousServer() == null
+        && (!event.getResult().isAllowed()
+            || event.getResult().getServer().filter(targetServer::equals).isEmpty())) {
+      return;
+    }
 
     // Public API: allow addons to intercept and reroute/cancel before any internal logic
     try {
@@ -282,10 +710,11 @@ public class PlayerConnectionHandler {
     // by alreadyManagingStart, playerStartCooldown, or consumed startPassword checks.
     PendingConnect activePending = pendingConnects.get(player.getUniqueId());
     boolean vppInitiated =
-        (activePending != null
-                && !activePending.cancelled
-                && activePending.serverName.equalsIgnoreCase(serverName))
-            || serverName.equals(autoConnectTargets.get(player.getUniqueId()));
+        activePending != null
+            && activePending.owner == player
+            && !activePending.cancelled
+            && activePending.transferRequested
+            && activePending.serverName.equalsIgnoreCase(serverName);
     if (vppInitiated) {
       logger.debug(
           "Allowing VPP-initiated transfer for {} -> {}.",
@@ -300,10 +729,15 @@ public class PlayerConnectionHandler {
     }
 
     // Already starting / settling / queued — skip blocking online check on the event thread
-    boolean alreadyManagingStart = startingServers.contains(serverName)
-        || settlingServers.contains(serverName)
-        || hasActiveWaiters(serverName);
-    boolean isOnline = alreadyManagingStart
+    final UUID observedGeneration;
+    final boolean alreadyManagingStart;
+    synchronized (startingServers) {
+      observedGeneration = plugin.getStartingServerGenerations().get(serverName);
+      alreadyManagingStart = startingServers.contains(serverName)
+          || settlingServers.contains(serverName);
+    }
+    boolean managedOrWaiting = alreadyManagingStart || hasActiveWaiters(serverName);
+    boolean isOnline = managedOrWaiting
         ? false
         : apiClient.isServerOnline(serverName, serverId);
 
@@ -332,10 +766,17 @@ public class PlayerConnectionHandler {
         event.setResult(ServerPreConnectEvent.ServerResult.denied());
         return;
       }
-      startingServers.remove(serverName);
-      startInitiators.remove(serverName);
-      plugin.getStartingServersSince().remove(serverName);
-      joinedSinceColdStart.add(serverName);
+      synchronized (startingServers) {
+        // The panel response may predate a newly claimed start.
+        if (startingServers.contains(serverName)
+            && !java.util.Objects.equals(observedGeneration,
+                plugin.getStartingServerGenerations().get(serverName))) {
+          event.setResult(ServerPreConnectEvent.ServerResult.denied());
+          return;
+        }
+        releaseObservedStartingState(serverName, observedGeneration);
+        joinedSinceColdStart.add(serverName);
+      }
       logger.debug("Server {} is online. Allowing connection for {}.", serverName, player.getUsername());
       return;
     }
@@ -376,6 +817,76 @@ public class PlayerConnectionHandler {
     return false;
   }
 
+  /**
+   * Only admitted players already connected to a backend may enter here.
+   * Initial login requires a separate, authentication-safe integration.
+   */
+  private boolean tryVirtualHolding(ServerPreConnectEvent event, Player player,
+      String serverName, PteroServerInfo serverInfo) {
+    var coordinator = virtualLimbo;
+    boolean initial = isInitialVirtualHoldingEligible(event, player);
+    // Virtual waiting is independent of the physical holding-server setting.
+    boolean switching = configurationManager.isVirtualLimboEnabled()
+        && event.getPreviousServer() != null && player.isActive()
+        && player.getCurrentServer().isPresent()
+        && player.getProtocolState() == ProtocolState.PLAY
+        && proxyServer.getPlayer(player.getUniqueId()).orElse(null) == player
+        && event.getResult().isAllowed()
+        && event.getResult().getServer().filter(event.getOriginalServer()::equals).isPresent();
+    if (coordinator == null || (!initial && !switching)) {
+      return false;
+    }
+    // Do not replace an existing virtual session with a second one.
+    if (coordinator.find(player.getUniqueId()).isPresent()) {
+      event.setResult(ServerPreConnectEvent.ServerResult.denied());
+      return true;
+    }
+    event.setResult(ServerPreConnectEvent.ServerResult.denied());
+    boolean accepted = coordinator.enter(player, serverName, failure -> {
+      logger.warn("Virtual holding entry failed for {}: {}", player.getUsername(), failure.toString());
+      // Do not clean up a replacement connection's queue on a late callback.
+      if (proxyServer.getPlayer(player.getUniqueId()).orElse(null) != player
+          || coordinator.find(player.getUniqueId()).isPresent()) return;
+      removeWaitingPlayer(player.getUniqueId(), serverName);
+      if (initial && player.isActive()) {
+        player.disconnect(Component.text("Virtual waiting could not be started. Please reconnect."));
+      }
+    });
+    if (!accepted) {
+      if (initial && player.isActive()
+          && coordinator.find(player.getUniqueId()).isEmpty()) {
+        player.disconnect(Component.text("Virtual waiting is unavailable. Please reconnect."));
+      }
+      return true;
+    }
+    if (player.isActive() && coordinator.find(player)
+        .map(s -> s.ticket().target().equalsIgnoreCase(serverName)).orElse(false)) {
+      var entry = coordinator.find(player).orElse(null);
+      scheduleDelayedConnect(player, serverName, serverInfo);
+      if (entry != null && entry.ticket().target().equalsIgnoreCase(serverName)) {
+        var ticket = entry.ticket();
+        proxyServer.getScheduler().buildTask(plugin, () -> {
+          if (!coordinator.expireEntry(ticket)) return;
+          // A replacement session, pending connect, or replacement connection owns
+          // the player now; this old entry timeout must not clean up that state.
+          if (proxyServer.getPlayer(player.getUniqueId()).orElse(null) != player
+              || coordinator.find(player.getUniqueId()).isPresent()
+              || pendingConnects.containsKey(player.getUniqueId())) return;
+          autoConnectTargets.remove(player.getUniqueId(), serverName);
+          removeWaitingPlayer(player.getUniqueId(), serverName);
+          if (player.isActive()
+              && proxyServer.getPlayer(player.getUniqueId()).orElse(null) == player
+              && coordinator.find(player.getUniqueId()).isEmpty()
+              && !pendingConnects.containsKey(player.getUniqueId())) {
+            player.disconnect(Component.text("Virtual waiting entry timed out. Please reconnect."));
+          }
+        }).delay(30, TimeUnit.SECONDS).schedule();
+      }
+      player.sendMessage(messagesManager.prefixed(MessageKey.CONNECT_SERVER_STARTING, "server", serverName));
+    }
+    return true;
+  }
+
   private void handleOfflineServerConnection(
       ServerPreConnectEvent event,
       Player player,
@@ -387,6 +898,7 @@ public class PlayerConnectionHandler {
       MessageKey key = (initiator != null && initiator.equals(player.getUniqueId()))
           ? MessageKey.CONNECT_SERVER_STARTING_INITIATOR
           : MessageKey.CONNECT_SERVER_STARTING;
+      if (tryVirtualHolding(event, player, serverName, serverInfo)) return;
       // If configured, route the player to limbo (or lobby fallback) instead of denying
       if (configurationManager.isSendToLimboOnStart()) {
         Optional<RegisteredServer> holdingOpt = findHoldingServer();
@@ -473,19 +985,16 @@ public class PlayerConnectionHandler {
       }
     }
 
-    if (startingServers.contains(serverName) && isStaleStart(serverName, serverId)) {
+    if (releaseStaleStartingState(serverName, serverId)) {
       logger.info("Previous start of '{}' was abandoned (panel reports offline). Starting again.", serverName);
-      startingServers.remove(serverName);
     }
-    if (!startingServers.contains(serverName)) {
+    // Claim the start atomically, including against the capacity watcher.
+    if (claimStartingState(serverName, player.getUniqueId())) {
       logger.info(
           "Attempting to start server '{}' ({}) for player {}",
           serverName,
           serverId,
           player.getUsername());
-      startingServers.add(serverName);
-      startInitiators.putIfAbsent(serverName, player.getUniqueId());
-      plugin.getStartingServersSince().put(serverName, System.currentTimeMillis());
       playerCooldowns.put(player.getUniqueId(), System.currentTimeMillis());
       if (plugin.getServerLifecycleManager() != null) {
         plugin.getServerLifecycleManager().cancelScheduledShutdown(serverName, "cold start requested by " + player.getUsername());
@@ -500,6 +1009,7 @@ public class PlayerConnectionHandler {
       scheduleInitialIdleCheck(serverName, serverId);
     }
 
+    if (tryVirtualHolding(event, player, serverName, serverInfo)) return;
     boolean useLimbo = configurationManager.isSendToLimboOnStart();
     Optional<RegisteredServer> holdingOpt = useLimbo ? findHoldingServer() : Optional.empty();
 
@@ -738,10 +1248,8 @@ public class PlayerConnectionHandler {
                 }
 
                 // A start stopped from outside (panel/admin) leaves a stale 'starting' flag
-                if (startingServers.contains(targetServerName)
-                    && isStaleStart(targetServerName, targetServerInfo.getServerId())) {
+                if (releaseStaleStartingState(targetServerName, targetServerInfo.getServerId())) {
                   logger.info("Start of '{}' was abandoned (panel reports offline). Retrying for waiters.", targetServerName);
-                  startingServers.remove(targetServerName);
                 }
                 // Capacity-queued: try to send START once a slot is available
                 if (!startingServers.contains(targetServerName)
@@ -818,6 +1326,10 @@ public class PlayerConnectionHandler {
   }
 
   private void handleStartupTimeout(String targetServerName, Set<UUID> waiting) {
+    UUID observedGeneration;
+    synchronized (startingServers) {
+      observedGeneration = plugin.getStartingServerGenerations().get(targetServerName);
+    }
     logger.error(
         "Server {} did not come online within the expected time. Cancelling connect tasks for {} player(s).",
         targetServerName,
@@ -833,7 +1345,39 @@ public class PlayerConnectionHandler {
                           MessageKey.CONNECT_START_TIMEOUT,
                           "server", targetServerName,
                           "seconds", String.valueOf(timeoutSec))));
-      pendingConnects.remove(playerId);
+      PendingConnect pending = pendingConnects.get(playerId);
+      if (pending != null && pending.serverName.equalsIgnoreCase(targetServerName)) {
+        pending.cancelled = true;
+        pendingConnects.remove(playerId, pending);
+      }
+      var coordinator = virtualLimbo;
+      if (coordinator != null) {
+        Player timedOutPlayer = proxyServer.getPlayer(playerId).orElse(null);
+        coordinator.find(playerId)
+            .filter(session -> session.ticket().target().equalsIgnoreCase(targetServerName))
+            .ifPresent(session -> {
+              try {
+                if (!coordinator.cancel(session.ticket())) return;
+              } catch (RuntimeException failure) {
+                logger.warn("Virtual holding timeout cleanup failed for {}: {}", playerId, failure.toString());
+              }
+              // Avoid touching a replacement session or a different connection.
+              if (coordinator.find(playerId).isPresent()
+                  || proxyServer.getPlayer(playerId).orElse(null) != timedOutPlayer) return;
+              autoConnectTargets.remove(playerId, targetServerName);
+              softRequeueAttempts.remove(playerId);
+              if (plugin.getPersistentQueueService() != null) {
+                var persisted = plugin.getPersistentQueueService().get(playerId);
+                if (persisted != null && targetServerName.equalsIgnoreCase(persisted.targetServer)) {
+                  plugin.getPersistentQueueService().clear(playerId);
+                }
+              }
+              if (timedOutPlayer != null && timedOutPlayer.isActive()) {
+                timedOutPlayer.disconnect(messagesManager.prefixed(MessageKey.CONNECT_START_TIMEOUT,
+                    "server", targetServerName, "seconds", String.valueOf(timeoutSec)));
+              }
+            });
+      }
     }
     waiting.clear();
     activeStartupWatchers.remove(targetServerName);
@@ -841,10 +1385,19 @@ public class PlayerConnectionHandler {
     settlingServers.remove(targetServerName);
     if (configurationManager.getStartupTimeoutPolicy()
         == ConfigurationManager.StartupTimeoutPolicy.KEEP_STARTING) {
-      waitingPlayers.remove(targetServerName);
+      waitingPlayers.remove(targetServerName, waiting);
       // leave startingServers so players can re-queue without a full cold start
     } else {
-      clearStartingStateIfEmpty(targetServerName);
+      // Explicit timeout cancellation retains the original CANCEL policy.
+      // Acquire the startup monitor before the queue-map computation.
+      // Never acquire the startup monitor from inside a queue-map callback.
+      synchronized (startingServers) {
+        waitingPlayers.computeIfPresent(targetServerName, (name, current) -> {
+          if (current != waiting || !current.isEmpty()) return current;
+          releaseObservedStartingState(name, observedGeneration);
+          return null;
+        });
+      }
     }
   }
 
@@ -852,6 +1405,34 @@ public class PlayerConnectionHandler {
    * True when a START was sent a while ago but live panel state (WebSocket cache) says the
    * server is offline again — e.g. stopped from the panel mid-boot.
    */
+  private void releaseStartingState(String serverName) {
+    synchronized (startingServers) {
+      startInitiators.remove(serverName);
+      plugin.getStartingServerGenerations().remove(serverName);
+      plugin.getStartingServersSince().remove(serverName);
+      startingServers.remove(serverName);
+    }
+  }
+
+  /** Do not release a replacement start after delayed timeout cleanup. */
+  private boolean releaseObservedStartingState(String serverName, UUID observedGeneration) {
+    synchronized (startingServers) {
+      if (!startingServers.contains(serverName)
+          || !java.util.Objects.equals(plugin.getStartingServerGenerations().get(serverName),
+              observedGeneration)) return false;
+      releaseStartingState(serverName);
+      return true;
+    }
+  }
+
+  private boolean releaseStaleStartingState(String serverName, String serverId) {
+    synchronized (startingServers) {
+      if (!startingServers.contains(serverName) || !isStaleStart(serverName, serverId)) return false;
+      releaseStartingState(serverName);
+      return true;
+    }
+  }
+
   private boolean isStaleStart(String serverName, String serverId) {
     Long since = plugin.getStartingServersSince().get(serverName);
     long graceMs = Math.max(10, configurationManager.getStartupInitialCheckDelay()) * 1000L;
@@ -898,10 +1479,9 @@ public class PlayerConnectionHandler {
         }
       }
     }
-    if (!startingServers.add(serverName)) {
+    if (!claimStartingState(serverName, null)) {
       return false;
     }
-    plugin.getStartingServersSince().put(serverName, System.currentTimeMillis());
     if (plugin.getServerLifecycleManager() != null) {
       plugin.getServerLifecycleManager().cancelScheduledShutdown(serverName, "queued capacity start");
     }
@@ -914,6 +1494,18 @@ public class PlayerConnectionHandler {
     } catch (Exception ignored) {}
     scheduleInitialIdleCheck(serverName, serverInfo.getServerId());
     return true;
+  }
+
+  /** Publish the start claim and its metadata under the shared startup lock. */
+  private boolean claimStartingState(String serverName, UUID initiator) {
+    synchronized (startingServers) {
+      if (!startingServers.add(serverName)) return false;
+      if (initiator == null) startInitiators.remove(serverName);
+      else startInitiators.put(serverName, initiator);
+      plugin.getStartingServersSince().put(serverName, System.currentTimeMillis());
+      plugin.getStartingServerGenerations().put(serverName, UUID.randomUUID());
+      return true;
+    }
   }
 
   /** Cold-start power signals go through the PLAYER lane so BACKGROUND work cannot starve them. */
@@ -937,6 +1529,9 @@ public class PlayerConnectionHandler {
         continue;
       }
       Player player = playerOpt.get();
+      if (player.isActive() && hasVirtualWaiter(playerId, targetServerName)) {
+        continue;
+      }
       if (!player.isActive() || player.getCurrentServer().isEmpty()) {
         logger.info(
             "Player {} disconnected or left limbo while waiting for {}. Cancelling connect task.",
@@ -980,10 +1575,13 @@ public class PlayerConnectionHandler {
     if (waiting != null && !waiting.isEmpty()) {
       return;
     }
-    waitingPlayers.remove(serverName);
-    startingServers.remove(serverName);
-    plugin.getStartingServersSince().remove(serverName);
-    startInitiators.remove(serverName);
+    // An empty queue does not prove that an already submitted START has ended.
+    // Keep the start claim until the online/stale-state checks or periodic sweep
+    // release it. A new waiter may arrive while the panel is still starting.
+    if (waiting != null) {
+      waitingPlayers.computeIfPresent(serverName,
+          (name, current) -> current == waiting && current.isEmpty() ? null : current);
+    }
   }
 
   private void removeWaitingPlayer(UUID playerId, String serverName) {
@@ -991,11 +1589,50 @@ public class PlayerConnectionHandler {
     if (waiting != null) {
       waiting.remove(playerId);
     }
-    softRequeueAttempts.remove(playerId);
     clearStartingStateIfEmpty(serverName);
-    if (plugin.getPersistentQueueService() != null) {
-      plugin.getPersistentQueueService().clear(playerId);
+    // A late cleanup for one target must not clear another target's queue.
+    boolean waitingElsewhere = waitingPlayers.entrySet().stream()
+        .anyMatch(entry -> !entry.getKey().equalsIgnoreCase(serverName)
+            && entry.getValue().contains(playerId));
+    PendingConnect pending = pendingConnects.get(playerId);
+    if (waitingElsewhere || (pending != null && !pending.serverName.equalsIgnoreCase(serverName))) {
+      return;
     }
+    softRequeueAttempts.remove(playerId);
+    if (plugin.getPersistentQueueService() != null) {
+      var persisted = plugin.getPersistentQueueService().get(playerId);
+      if (persisted != null && serverName.equalsIgnoreCase(persisted.targetServer)) {
+        plugin.getPersistentQueueService().clear(playerId);
+      }
+    }
+  }
+
+  /** A transfer request alone is not proof of a successful backend join. */
+  @Subscribe
+  public void onVirtualBackendConnected(com.velocitypowered.api.event.player.ServerPostConnectEvent event) {
+    Player player = event.getPlayer();
+    var connected = player.getCurrentServer().orElse(null);
+    if (connected != null) {
+      confirmCoordinatedDispatch(player, connected.getServerInfo().getName());
+    }
+    var coordinator = virtualLimbo;
+    if (coordinator == null) return;
+    if (!player.isActive() || proxyServer.getPlayer(player.getUniqueId()).orElse(null) != player) return;
+    var session = coordinator.find(player).orElse(null);
+    if (session == null) return;
+    var current = player.getCurrentServer().orElse(null);
+    if (current == null) return;
+    String target = current.getServerInfo().getName();
+    if (!coordinator.confirm(session.ticket(), target)) return;
+    joinedSinceColdStart.add(target);
+    PendingConnect pending = pendingConnects.get(player.getUniqueId());
+    if (pending != null && pending.serverName.equalsIgnoreCase(target)) {
+      pending.cancelled = true;
+      pendingConnects.remove(player.getUniqueId(), pending);
+    }
+    autoConnectTargets.remove(player.getUniqueId(), target);
+    removeWaitingPlayer(player.getUniqueId(), session.ticket().target());
+    logger.info("Confirmed virtual holding transfer for {} to {}.", player.getUsername(), target);
   }
 
   private void connectPlayerToServer(Player player, String serverName) {
@@ -1003,8 +1640,10 @@ public class PlayerConnectionHandler {
   }
 
   private void connectPlayerToServer(Player player, String serverName, boolean fromStartupWait) {
+    Player registered = proxyServer.getPlayer(player.getUniqueId()).orElse(null);
+    if (registered != null && registered != player) return;
     if (!player.isActive()) {
-      cancelPendingConnect(player.getUniqueId());
+      cancelPendingConnect(player);
       return;
     }
 
@@ -1013,11 +1652,12 @@ public class PlayerConnectionHandler {
             player.getUniqueId(),
             (id, existing) -> {
               if (existing != null
+                  && existing.owner == player
                   && !existing.cancelled
                   && existing.serverName.equals(serverName)) {
                 return existing;
               }
-              return new PendingConnect(serverName, fromStartupWait);
+              return new PendingConnect(player, serverName, fromStartupWait);
             });
     if (pending.cancelled || !pending.serverName.equals(serverName)) {
       return;
@@ -1039,6 +1679,107 @@ public class PlayerConnectionHandler {
     }
 
     RegisteredServer targetServer = serverOpt.get();
+
+    // Permissions may have changed while the backend was starting.
+    var maintenance = plugin.getMaintenanceCoordinator();
+    var whitelist = plugin.getWhitelistManager();
+    boolean maintenanceBlocked = maintenance != null && maintenance.isBlocked(player, serverName);
+    boolean whitelistBlocked = whitelist != null
+        && !whitelist.isPlayerWhitelisted(serverName, player.getUsername());
+    if (maintenanceBlocked || whitelistBlocked) {
+      if (!pendingConnects.remove(player.getUniqueId(), pending)) return;
+      pending.cancelled = true;
+      autoConnectTargets.remove(player.getUniqueId(), serverName);
+      removeWaitingPlayer(player.getUniqueId(), serverName);
+      if (player.isActive()) {
+        player.sendMessage(maintenanceBlocked
+            ? messagesManager.prefixed(MessageKey.CONNECT_MAINTENANCE_BLOCKED, "detail", "")
+            : messagesManager.prefixed(MessageKey.CONNECT_NOT_WHITELISTED));
+      }
+      var holding = virtualLimbo;
+      if (holding != null) {
+        var session = holding.find(player).orElse(null);
+        if (session != null && session.ticket().target().equalsIgnoreCase(serverName)) {
+          holding.cancel(session.ticket());
+        }
+      }
+      return;
+    }
+
+    // Virtual players have no current backend; use the gateway rather than
+    // the ordinary Velocity connection path. Completion is confirmed separately.
+    var coordinator = virtualLimbo;
+    if (coordinator != null) {
+      var virtualSession = coordinator.find(player).orElse(null);
+      if (virtualSession == null && coordinator.find(player.getUniqueId()).isPresent()) return;
+      if (virtualSession != null) {
+        var ticket = virtualSession.ticket();
+        if (!ticket.target().equalsIgnoreCase(serverName)) return;
+        if (virtualSession.state() ==
+            de.tubyoub.velocitypteropower.service.VirtualLimboSessions.State.TRANSFERRING) return;
+        if (virtualSession.state() ==
+            de.tubyoub.velocitypteropower.service.VirtualLimboSessions.State.ENTERING) {
+          proxyServer.getScheduler().buildTask(plugin, () -> {
+            if (coordinator.find(player).map(s -> s.ticket().equals(ticket)).orElse(false)) {
+              connectPlayerToServer(player, serverName, fromStartupWait);
+            }
+          }).delay(CONNECT_RETRY_DELAY_SECONDS, TimeUnit.SECONDS).schedule();
+          return;
+        }
+        try {
+          pending.transferRequested = true;
+          if (coordinator.transfer(player, targetServer)) {
+            logger.info("Requested virtual holding transfer for {} to {}.", player.getUsername(), serverName);
+            proxyServer.getScheduler().buildTask(plugin, () -> {
+              if (!coordinator.expireTransfer(ticket)) return;
+              pending.cancelled = true;
+              pendingConnects.remove(player.getUniqueId(), pending);
+              if (proxyServer.getPlayer(player.getUniqueId()).orElse(null) != player
+                  || coordinator.find(player.getUniqueId()).isPresent()
+                  || pendingConnects.containsKey(player.getUniqueId())) return;
+              autoConnectTargets.remove(player.getUniqueId(), serverName);
+              removeWaitingPlayer(player.getUniqueId(), serverName);
+              // The backend may have connected before its post-connect event was delivered.
+              if (player.getCurrentServer().map(cs -> cs.getServer().equals(targetServer)).orElse(false)) {
+                joinedSinceColdStart.add(serverName);
+                return;
+              }
+              logger.warn("Virtual holding transfer timed out for {} to {}.", player.getUsername(), serverName);
+              if (player.isActive()
+                  && proxyServer.getPlayer(player.getUniqueId()).orElse(null) == player
+                  && coordinator.find(player.getUniqueId()).isEmpty()
+                  && !pendingConnects.containsKey(player.getUniqueId())) {
+                // Recheck the actual backend immediately before disconnecting.
+                if (player.getCurrentServer().map(cs -> cs.getServer().equals(targetServer)).orElse(false)) {
+                  joinedSinceColdStart.add(serverName);
+                  return;
+                }
+                player.disconnect(Component.text("Timed out connecting to the requested server."));
+              }
+            }).delay(60, TimeUnit.SECONDS).schedule();
+          } else {
+            pending.transferRequested = false;
+          }
+        } catch (RuntimeException failure) {
+          logger.warn("Virtual holding transfer failed for {}: {}", player.getUsername(), failure.toString());
+          pending.cancelled = true;
+          pendingConnects.remove(player.getUniqueId(), pending);
+          if (proxyServer.getPlayer(player.getUniqueId()).orElse(null) != player
+              || coordinator.find(player.getUniqueId()).isPresent()
+              || pendingConnects.containsKey(player.getUniqueId())) return;
+          autoConnectTargets.remove(player.getUniqueId(), serverName);
+          removeWaitingPlayer(player.getUniqueId(), serverName);
+          if (player.isActive()
+              && coordinator.find(player.getUniqueId()).isEmpty()
+              && !pendingConnects.containsKey(player.getUniqueId())
+              && proxyServer.getPlayer(player.getUniqueId()).orElse(null) == player) {
+            player.disconnect(Component.text("Unable to connect to the requested server."));
+          }
+        }
+        return;
+      }
+    }
+
 
     if (player
         .getCurrentServer()
@@ -1066,16 +1807,22 @@ public class PlayerConnectionHandler {
         state,
         pending.retryCount + 1,
         fromStartupWait);
+    pending.transferRequested = true;
     autoConnectTargets.put(player.getUniqueId(), serverName);
     player.createConnectionRequest(targetServer).connect().whenComplete((result, throwable) -> {
+      // Observe only: a callback is not proof that a coordinated admission can
+      // be released. In particular, retries and late post-connect are possible.
+      observeCoordinatedConnectionOutcome(player, serverName, result, throwable);
+      if (!ownsPendingConnect(player, pending)) return;
+      pending.transferRequested = false;
       autoConnectTargets.remove(player.getUniqueId(), serverName);
       if (!player.isActive()) {
-        cancelPendingConnect(player.getUniqueId());
+        cancelPendingConnect(player);
         return;
       }
 
       PendingConnect current = pendingConnects.get(player.getUniqueId());
-      if (current == null || current.cancelled) {
+      if (current != pending || !ownsPendingConnect(player, pending)) {
         return;
       }
 
@@ -1106,13 +1853,13 @@ public class PlayerConnectionHandler {
         case SUCCESS -> {
           joinedSinceColdStart.add(serverName);
           logger.info("{} moved to {}", player.getUsername(), serverName);
-          pendingConnects.remove(player.getUniqueId());
+          if (!pendingConnects.remove(player.getUniqueId(), pending)) return;
           removeWaitingPlayer(player.getUniqueId(), serverName);
         }
         case ALREADY_CONNECTED -> {
           joinedSinceColdStart.add(serverName);
           logger.debug("{} was already on {}", player.getUsername(), serverName);
-          pendingConnects.remove(player.getUniqueId());
+          if (!pendingConnects.remove(player.getUniqueId(), pending)) return;
           removeWaitingPlayer(player.getUniqueId(), serverName);
         }
         case SERVER_DISCONNECTED -> {
@@ -1126,7 +1873,7 @@ public class PlayerConnectionHandler {
                 "Connect status for {} to {} was SERVER_DISCONNECTED with backend reason — not retrying.",
                 player.getUsername(),
                 serverName);
-            pendingConnects.remove(player.getUniqueId());
+            if (!pendingConnects.remove(player.getUniqueId(), pending)) return;
             removeWaitingPlayer(player.getUniqueId(), serverName);
             return;
           }
@@ -1137,7 +1884,7 @@ public class PlayerConnectionHandler {
               "Connect status for {} to {} was SERVER_DISCONNECTED — not retrying (backend message preserved).",
               player.getUsername(),
               serverName);
-          pendingConnects.remove(player.getUniqueId());
+          if (!pendingConnects.remove(player.getUniqueId(), pending)) return;
           removeWaitingPlayer(player.getUniqueId(), serverName);
         }
         case CONNECTION_IN_PROGRESS -> scheduleConnectRetry(player, serverName, current, status.name());
@@ -1147,7 +1894,7 @@ public class PlayerConnectionHandler {
               player.getUsername(),
               serverName,
               status);
-          pendingConnects.remove(player.getUniqueId());
+          if (!pendingConnects.remove(player.getUniqueId(), pending)) return;
           removeWaitingPlayer(player.getUniqueId(), serverName);
         }
       }
@@ -1155,7 +1902,7 @@ public class PlayerConnectionHandler {
   }
 
   private boolean trySoftRequeueAfterPrematureKick(Player player, String serverName, PendingConnect pending) {
-    if (!pending.fromStartupWait) {
+    if (!ownsPendingConnect(player, pending) || !pending.fromStartupWait) {
       return false;
     }
     int grace = configurationManager.getSoftRequeueGraceSeconds();
@@ -1176,9 +1923,9 @@ public class PlayerConnectionHandler {
     if (info == null) {
       return false;
     }
+    if (!pendingConnects.remove(player.getUniqueId(), pending)) return false;
     pending.softRequeueCount = attempts + 1;
     softRequeueAttempts.put(player.getUniqueId(), pending.softRequeueCount);
-    pendingConnects.remove(player.getUniqueId());
     logger.info(
         "Soft-requeueing {} for {} after premature SERVER_DISCONNECTED ({}/{}).",
         player.getUsername(),
@@ -1214,9 +1961,10 @@ public class PlayerConnectionHandler {
 
   private void scheduleConnectRetry(Player player, String serverName, PendingConnect pending, String reason) {
     if (!player.isActive()) {
-      cancelPendingConnect(player.getUniqueId());
+      cancelPendingConnect(player);
       return;
     }
+    if (!ownsPendingConnect(player, pending)) return;
     pending.retryCount++;
     if (pending.retryCount > MAX_CONNECT_RETRIES) {
       logger.warn(
@@ -1225,7 +1973,7 @@ public class PlayerConnectionHandler {
           player.getUsername(),
           MAX_CONNECT_RETRIES,
           reason);
-      pendingConnects.remove(player.getUniqueId());
+      if (!pendingConnects.remove(player.getUniqueId(), pending)) return;
       removeWaitingPlayer(player.getUniqueId(), serverName);
       return;
     }
@@ -1239,9 +1987,27 @@ public class PlayerConnectionHandler {
         MAX_CONNECT_RETRIES);
     proxyServer
         .getScheduler()
-        .buildTask(plugin, () -> connectPlayerToServer(player, serverName, pending.fromStartupWait))
+        .buildTask(plugin, () -> {
+          if (ownsPendingConnect(player, pending)) {
+            connectPlayerToServer(player, serverName, pending.fromStartupWait);
+          }
+        })
         .delay(CONNECT_RETRY_DELAY_SECONDS, java.util.concurrent.TimeUnit.SECONDS)
         .schedule();
+  }
+
+  private boolean ownsPendingConnect(Player player, PendingConnect pending) {
+    Player registered = proxyServer.getPlayer(player.getUniqueId()).orElse(null);
+    return pending.owner == player && !pending.cancelled
+        && (registered == null || registered == player)
+        && pendingConnects.get(player.getUniqueId()) == pending;
+  }
+
+  private boolean isCurrentStartupGeneration(String serverName, UUID generation) {
+    synchronized (startingServers) {
+      return generation != null && startingServers.contains(serverName)
+          && generation.equals(plugin.getStartingServerGenerations().get(serverName));
+    }
   }
 
   private void scheduleInitialIdleCheck(String serverName, String serverId) {
@@ -1254,7 +2020,12 @@ public class PlayerConnectionHandler {
         || configurationManager.getBalancerLimbos().contains(serverName)) {
       return;
     }
-    joinedSinceColdStart.remove(serverName);
+    final UUID observedGeneration;
+    synchronized (startingServers) {
+      observedGeneration = plugin.getStartingServerGenerations().get(serverName);
+      if (observedGeneration == null) return;
+      joinedSinceColdStart.remove(serverName);
+    }
 
     long recheckInterval = Math.max(5, configurationManager.getStartupInitialCheckDelay());
     // Stop polling a server that never comes up (crash loop / panel refused the start)
@@ -1268,6 +2039,8 @@ public class PlayerConnectionHandler {
             new Runnable() {
               @Override
               public void run() {
+                if (!isCurrentStartupGeneration(serverName, observedGeneration)
+                    || configurationManager.getIdleStartShutdownTime() < 0) return;
                 if (configurationManager.getAlwaysOnlineList() != null
                     && configurationManager.getAlwaysOnlineList().contains(serverName)) {
                   logger.debug("Initial idle check for {}: always-online, skipping.", serverName);
@@ -1303,14 +2076,19 @@ public class PlayerConnectionHandler {
                 }
                 if (online) {
                   if (apiClient.isServerEmpty(serverName) && !hasActiveWaiters(serverName)) {
+                    // Recheck after the panel queries; never stop a known replacement start.
+                    if (!isCurrentStartupGeneration(serverName, observedGeneration)
+                        || configurationManager.getIdleStartShutdownTime() < 0
+                        || joinedSinceColdStart.contains(serverName)
+                        || hasActiveWaiters(serverName)) return;
                     logger.info(
                         messagesManager.raw(MessageKey.SERVER_IDLE_SHUTDOWN)
                             .replace("<server>", serverName));
                     apiClient.powerServer(serverId, PowerSignal.STOP);
-                    startingServers.remove(serverName);
+                    releaseObservedStartingState(serverName, observedGeneration);
                   } else if (!apiClient.isServerEmpty(serverName)) {
                     logger.debug("Initial idle check for {}: Players present. Cancelling idle shutdown task.", serverName);
-                    startingServers.remove(serverName);
+                    releaseObservedStartingState(serverName, observedGeneration);
                   } else {
                     reschedule();
                   }

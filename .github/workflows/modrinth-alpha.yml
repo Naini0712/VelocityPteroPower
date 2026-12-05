@@ -14,9 +14,11 @@ on:
 permissions:
   contents: write
 
+# All branches update the same rolling nightly tag/release. Serialize publishing
+# globally so one branch cannot delete another branch's release mid-upload.
 concurrency:
-  group: modrinth-alpha-${{ github.ref }}
-  cancel-in-progress: true
+  group: modrinth-alpha-nightly
+  cancel-in-progress: false
 
 jobs:
   publish:

@@ -20,6 +20,10 @@ import de.tubyoub.velocitypteropower.manager.MessageKey;
 import de.tubyoub.velocitypteropower.manager.WhitelistManager;
 import de.tubyoub.velocitypteropower.model.PteroServerInfo;
 import de.tubyoub.velocitypteropower.service.UpdateService;
+import de.tubyoub.velocitypteropower.service.AdmissionRegistry;
+import de.tubyoub.velocitypteropower.service.AdmissionGate;
+import de.tubyoub.velocitypteropower.service.CoordinatorWorker;
+import de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings;
 import de.tubyoub.velocitypteropower.util.FilteredComponentLogger;
 import de.tubyoub.velocitypteropower.util.Metrics;
 import de.tubyoub.velocitypteropower.util.RateLimitTracker;
@@ -53,6 +57,11 @@ public class VelocityPteroPower {
     private de.tubyoub.velocitypteropower.util.PanelRequestScheduler panelRequestScheduler;
     private UpdateService updateService;
     private PlayerConnectionHandler playerConnectionHandler;
+    private final AdmissionRegistry admissionRegistry = new AdmissionRegistry();
+    private final CoordinatorWorker coordinatorWorker = new CoordinatorWorker();
+    private final AdmissionGate admissionGate = new AdmissionGate(admissionRegistry, coordinatorWorker);
+    private volatile PowerCoordinatorSettings startupCoordinatorSettings = PowerCoordinatorSettings.invalid();
+    private de.tubyoub.velocitypteropower.service.VirtualLimboCoordinator virtualLimboCoordinator;
     private ServerLifecycleManager serverLifecycleManager;
     private ServerSwitchListener serverSwitchListener;
     private LobbyBalancerManager lobbyBalancerManager;
@@ -79,6 +88,7 @@ public class VelocityPteroPower {
     private final Map<String, UUID> startInitiators = new ConcurrentHashMap<>();
     // Track when a server was marked as starting, for periodic cleanup
     private final Map<String, Long> startingServersSince = new ConcurrentHashMap<>();
+    private final Map<String, UUID> startingServerGenerations = new ConcurrentHashMap<>();
 
     // bStats metrics instance and counters
     private Metrics metrics;
@@ -106,6 +116,7 @@ public class VelocityPteroPower {
 
         this.configurationManager = new ConfigurationManager(this);
         configurationManager.loadConfig();
+        this.startupCoordinatorSettings = configurationManager.getPowerCoordinatorSettings();
         this.serverInfoMap = configurationManager.getServerInfoMap();
         this.updateLoggerLevel();
 
@@ -141,7 +152,8 @@ public class VelocityPteroPower {
         }
 
         this.serverLifecycleManager = new ServerLifecycleManager(proxyServer, this);
-        this.playerConnectionHandler = new PlayerConnectionHandler(proxyServer, this);
+        this.playerConnectionHandler = new PlayerConnectionHandler(proxyServer, this,
+                admissionGate, startupCoordinatorSettings);
         this.serverSwitchListener = new ServerSwitchListener(this, serverLifecycleManager);
         // Initialize and optionally start built-in lobby/limbo balancer (controlled solely by config)
         boolean enableBuiltin = configurationManager.isBuiltinLobbyBalancerEnabled();
@@ -295,6 +307,7 @@ public class VelocityPteroPower {
 
         commandManager.register(
                 commandManager.metaBuilder("ptero").aliases("vpp").build(), new PteroCommand(this));
+        initializeVirtualLimbo();
         proxyServer.getEventManager().register(this, playerConnectionHandler);
         proxyServer.getEventManager().register(this, serverSwitchListener);
         if (configurationManager.isExternalMaintenanceProvidersEnabled() && maintenanceCoordinator != null) {
@@ -362,8 +375,32 @@ public class VelocityPteroPower {
         filteredLogger.info("VelocityPteroPower v{} successfully loaded.", VERSION);
     }
 
+    private void initializeVirtualLimbo() {
+        if (!configurationManager.isVirtualLimboEnabled()) return;
+        try {
+            Class<?> adapter = Class.forName(
+                    "de.tubyoub.velocitypteropower.service.LimboApiGateway",
+                    true, getClass().getClassLoader());
+            var gateway = (de.tubyoub.velocitypteropower.service.VirtualLimboGateway)
+                    adapter.getMethod("fromProxy", ProxyServer.class).invoke(null, proxyServer);
+            var coordinator = new de.tubyoub.velocitypteropower.service.VirtualLimboCoordinator(gateway);
+            this.virtualLimboCoordinator = coordinator;
+            playerConnectionHandler.setVirtualLimboCoordinator(coordinator);
+            filteredLogger.info("Experimental virtual holding initialized (existing backend players only).");
+        } catch (ReflectiveOperationException | RuntimeException | LinkageError failure) {
+            filteredLogger.warn("Virtual holding unavailable; retaining existing waiting behavior: {}", failure.toString());
+        }
+    }
+
     @Subscribe
     public void onProxyShutdown(ProxyShutdownEvent event) {
+        // No live admission events are wired yet. Stop accepting transport work.
+        coordinatorWorker.close();
+        try {
+            if (virtualLimboCoordinator != null) virtualLimboCoordinator.shutdown();
+        } catch (RuntimeException failure) {
+            filteredLogger.warn("Virtual holding shutdown failed: {}", failure.toString());
+        }
         try {
             var rawList = configurationManager.getShutdownOnProxyExitList();
             if (serverInfoMap == null || rawList == null) return;
@@ -421,6 +458,10 @@ public class VelocityPteroPower {
         String oldKey = configurationManager.getPterodactylApiKey();
 
         configurationManager.loadConfig();
+        if (startupCoordinatorSettings.mode() != PowerCoordinatorSettings.Mode.DISABLED
+                || configurationManager.getPowerCoordinatorSettings().mode() != PowerCoordinatorSettings.Mode.DISABLED) {
+            filteredLogger.warn("Power coordinator settings are fixed at startup; restart the proxy to apply changes.");
+        }
         this.updateLoggerLevel();
         messagesManager.loadMessages();
         whitelistManager.initialize();
@@ -592,6 +633,19 @@ public class VelocityPteroPower {
         filteredLogger.error("=================================================");
     }
 
+    // Package-private until the experimental admission lifecycle is fully integrated.
+    PowerCoordinatorSettings getStartupCoordinatorSettings() {
+        return startupCoordinatorSettings;
+    }
+
+    AdmissionGate getAdmissionGate() {
+        return admissionGate;
+    }
+
+    AdmissionRegistry getAdmissionRegistry() {
+        return admissionRegistry;
+    }
+
     public PlayerConnectionHandler getPlayerConnectionHandler() {
         return playerConnectionHandler;
     }
@@ -712,6 +766,25 @@ public class VelocityPteroPower {
         return startingServersSince;
     }
 
+    public Map<String, UUID> getStartingServerGenerations() {
+        return startingServerGenerations;
+    }
+
+    /** Ignore sweep observations whose recorded start has already been replaced. */
+    private void clearObservedStartingState(String name, UUID observedGeneration, boolean requireEmptyQueue) {
+        synchronized (startingServers) {
+            if (!startingServers.contains(name)) return;
+            if (requireEmptyQueue) {
+                Set<UUID> waiting = waitingPlayers.get(name);
+                if (waiting != null && !waiting.isEmpty()) return;
+            }
+            if (!startingServerGenerations.remove(name, observedGeneration)) return;
+            startingServersSince.remove(name);
+            startInitiators.remove(name);
+            startingServers.remove(name);
+        }
+    }
+
     private void scheduleStartingServersSweep() {
         final int sweepIntervalSeconds = 60; // run every 60 seconds
         Runnable sweep = new Runnable() {
@@ -720,37 +793,38 @@ public class VelocityPteroPower {
                     long now = System.currentTimeMillis();
                     var namesSnapshot = Set.copyOf(startingServers);
                     for (String name : namesSnapshot) {
+                        Long observedStart;
+                        UUID observedGeneration;
+                        synchronized (startingServers) {
+                            if (!startingServers.contains(name)) continue;
+                            observedStart = startingServersSince.get(name);
+                            observedGeneration = startingServerGenerations.get(name);
+                        }
+                        if (observedStart == null || observedGeneration == null) continue;
                         PteroServerInfo info = serverInfoMap.get(name);
                         if (info == null) {
                             // Not managed anymore; clean up
-                            startingServers.remove(name);
-                            startInitiators.remove(name);
-                            startingServersSince.remove(name);
+                            clearObservedStartingState(name, observedGeneration, false);
                             continue;
                         }
                         boolean online = rateLimitTracker.canMakeRequest() && apiClient.isServerOnline(name, info.getServerId());
                         if (online) {
                             filteredLogger.debug("Cleanup sweep: '{}' is online. Clearing 'starting' state.", name);
-                            startingServers.remove(name);
-                            startInitiators.remove(name);
-                            startingServersSince.remove(name);
+                            clearObservedStartingState(name, observedGeneration, false);
                             continue;
                         }
-                        long since = startingServersSince.getOrDefault(name, now);
+                        long since = observedStart;
                         long maxWaitSeconds = configurationManager.getStartupInitialCheckDelay()
                                 + configurationManager.resolveStartupTimeout(info)
                                 + 10L; // small buffer
                         // Do not clear while players are still waiting
-                        if (waitingPlayers.containsKey(name)
-                                && waitingPlayers.get(name) != null
-                                && !waitingPlayers.get(name).isEmpty()) {
+                        Set<UUID> waiting = waitingPlayers.get(name);
+                        if (waiting != null && !waiting.isEmpty()) {
                             continue;
                         }
                         if (now - since > maxWaitSeconds * 1000L) {
                             filteredLogger.warn("Cleanup sweep: '{}' exceeded max startup window ({}s). Clearing stuck state.", name, maxWaitSeconds);
-                            startingServers.remove(name);
-                            startInitiators.remove(name);
-                            startingServersSince.remove(name);
+                            clearObservedStartingState(name, observedGeneration, true);
                         }
                     }
                 } catch (Exception ex) {

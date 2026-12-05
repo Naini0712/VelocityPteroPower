@@ -1,0 +1,188 @@
+name: Fork verification
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: '**/pom.xml'
+      - name: Build and verify
+        run: |
+          retry_maven() {
+            local attempt rc log
+            for attempt in 1 2 3; do
+              log=$(mktemp)
+              if "$@" > "$log" 2>&1; then
+                cat "$log"
+                rm -f "$log"
+                return 0
+              else
+                rc=$?
+              fi
+              cat "$log"
+              if [ "$attempt" -eq 3 ] || ! grep -Eq 'status code: 429|Too Many Requests' "$log"; then
+                rm -f "$log"
+                return "$rc"
+              fi
+              rm -f "$log"
+              sleep "$((attempt * 30))"
+            done
+          }
+          retry_maven mvn -B -ntp -U -pl vpp-plugin -am clean verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vpp-build
+          path: |
+            vpp-plugin/target/*-shaded.jar
+            vpp-api/target/*.jar
+            **/target/surefire-reports/*.xml
+          if-no-files-found: error
+  virtual-limbo:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+          cache-dependency-path: '**/pom.xml'
+      - uses: actions/checkout@v4
+        with:
+          repository: Naini0712/LimboAPI
+          ref: a72ac522e7494f88089f2afa687f3e117c6ca440
+          path: limboapi-source
+          persist-credentials: false
+      - name: Resolve pinned LimboAPI cache keys
+        id: limbo-cache-keys
+        working-directory: limboapi-source
+        run: |
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Cache Gradle dependencies
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-${{ runner.os }}-jdk25-${{ steps.limbo-cache-keys.outputs.revision }}
+          restore-keys: |
+            gradle-${{ runner.os }}-jdk25-
+      - name: Cache generated Minecraft compatibility data
+        id: limbo-minecraft-cache
+        uses: actions/cache@v4
+        with:
+          path: limboapi-source/plugin/build/minecraft
+          key: limbo-minecraft-${{ steps.limbo-cache-keys.outputs.revision }}
+      - name: Build pinned LimboAPI dependency
+        working-directory: limboapi-source
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon --max-workers=2 :api:jar
+          retry_maven() {
+            local attempt rc log
+            for attempt in 1 2 3; do
+              log=$(mktemp)
+              if "$@" > "$log" 2>&1; then
+                cat "$log"
+                rm -f "$log"
+                return 0
+              else
+                rc=$?
+              fi
+              cat "$log"
+              if [ "$attempt" -eq 3 ] || ! grep -Eq 'status code: 429|Too Many Requests' "$log"; then
+                rm -f "$log"
+                return "$rc"
+              fi
+              rm -f "$log"
+              sleep "$((attempt * 30))"
+            done
+          }
+          retry_maven mvn -B -ntp -U org.apache.maven.plugins:maven-install-plugin:3.1.4:install-file -Dfile=api/build/libs/api-1.2.0.jar -DgroupId=net.elytrium.limboapi -DartifactId=api -Dversion=1.2.0 -Dpackaging=jar -DgeneratePom=true
+      - name: Verify optional adapter
+        run: |
+          retry_maven() {
+            local attempt rc log
+            for attempt in 1 2 3; do
+              log=$(mktemp)
+              if "$@" > "$log" 2>&1; then
+                cat "$log"
+                rm -f "$log"
+                return 0
+              else
+                rc=$?
+              fi
+              cat "$log"
+              if [ "$attempt" -eq 3 ] || ! grep -Eq 'status code: 429|Too Many Requests' "$log"; then
+                rm -f "$log"
+                return "$rc"
+              fi
+              rm -f "$log"
+              sleep "$((attempt * 30))"
+            done
+          }
+          retry_maven mvn -B -ntp -U -Pvirtual-limbo,dev -pl vpp-plugin -am clean verify
+          jar tf vpp-plugin/target/*-shaded.jar > /tmp/vpp-jar-entries.txt
+          grep -Fx 'de/tubyoub/velocitypteropower/service/LimboApiGateway.class' /tmp/vpp-jar-entries.txt
+          if grep -q '^net/elytrium/limboapi/' /tmp/vpp-jar-entries.txt; then
+            echo 'LimboAPI must not be bundled'
+            exit 1
+          fi
+      - name: Regression-test virtual-limbo artifact guard
+        run: bash e2e/scripts/test-verify-virtual-limbo-artifact.sh
+      - name: Verify downloadable virtual-limbo artifact layout
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/virtual-limbo-artifact-check
+          cp vpp-plugin/target/*-shaded.jar /tmp/virtual-limbo-artifact-check/
+          printf '%s\n' "${GITHUB_SHA}" > /tmp/virtual-limbo-artifact-check/virtual-limbo-build.sha
+          (cd /tmp/virtual-limbo-artifact-check && zip -q /tmp/virtual-limbo-artifact.zip ./*-shaded.jar virtual-limbo-build.sha)
+          bash e2e/scripts/verify-virtual-limbo-artifact.sh /tmp/virtual-limbo-artifact.zip "${GITHUB_SHA}"
+      - name: Write virtual-limbo artifact provenance
+        run: printf '%s\n' "${GITHUB_SHA}" > vpp-plugin/target/virtual-limbo-build.sha
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vpp-virtual-limbo-build
+          path: |
+            vpp-plugin/target/virtual-limbo-build.sha
+            vpp-plugin/target/*-shaded.jar
+            **/target/surefire-reports/*.xml
+          if-no-files-found: error
+
+  verify-published-virtual-limbo-artifact:
+    needs: virtual-limbo
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+      - uses: actions/download-artifact@v4
+        with:
+          name: vpp-virtual-limbo-build
+          path: /tmp/published-virtual-limbo
+      - name: Verify exact uploaded artifact contents
+        run: |
+          set -euo pipefail
+          mapfile -d '' manifests < <(find /tmp/published-virtual-limbo -type f -name virtual-limbo-build.sha -print0)
+          mapfile -d '' jars < <(find /tmp/published-virtual-limbo -type f -name '*-shaded.jar' -print0)
+          test "${#manifests[@]}" -eq 1
+          test "${#jars[@]}" -eq 1
+          test "$(cat "${manifests[0]}")" = "$GITHUB_SHA"
+          mkdir -p /tmp/published-virtual-limbo-flat
+          cp "${manifests[0]}" "${jars[0]}" /tmp/published-virtual-limbo-flat/
+          (cd /tmp/published-virtual-limbo-flat && zip -q /tmp/published-virtual-limbo.zip ./*-shaded.jar virtual-limbo-build.sha)
+          bash e2e/scripts/verify-virtual-limbo-artifact.sh /tmp/published-virtual-limbo.zip "$GITHUB_SHA"

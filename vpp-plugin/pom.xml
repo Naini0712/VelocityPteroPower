@@ -74,6 +74,36 @@
     <profile>
       <id>beta</id>
     </profile>
+    <profile>
+      <id>virtual-limbo</id>
+      <dependencies>
+        <dependency>
+          <groupId>net.elytrium.limboapi</groupId>
+          <artifactId>api</artifactId>
+          <version>1.2.0</version>
+          <scope>provided</scope>
+        </dependency>
+      </dependencies>
+      <build>
+        <plugins>
+          <plugin>
+            <groupId>org.codehaus.mojo</groupId>
+            <artifactId>build-helper-maven-plugin</artifactId>
+            <version>3.6.1</version>
+            <executions>
+              <execution>
+                <id>add-limbo-source</id>
+                <phase>generate-sources</phase>
+                <goals><goal>add-source</goal></goals>
+                <configuration>
+                  <sources><source>src/limbo/java</source></sources>
+                </configuration>
+              </execution>
+            </executions>
+          </plugin>
+        </plugins>
+      </build>
+    </profile>
   </profiles>
 
   <build>
