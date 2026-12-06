@@ -240,6 +240,42 @@ lifecycle:
   # Or list specific servers by name.
   shutdownOnProxyExit: []
 
+# Experimental virtual waiting (requires the virtual-limbo build and LimboAPI).
+# Disabled by default. Restart the proxy after changing this setting.
+# Initial login is experimental; keep disabled pending runtime validation.
+# Virtual-only deployments: set lobbyBalancer.lobbies and limbos to [],
+# sendToLimboOnStart to false and enableBuiltin to false if no physical balancing is needed.
+# Virtual waiting does not require sendToLimboOnStart.
+virtualLimbo:
+  enabled: false
+  initialLoginEnabled: false
+
+# Initial-login waiting mode, independent of virtualLimbo for CONFIGURATION.
+# INHERIT retains the existing virtualLimbo.initialLoginEnabled behavior.
+# LEGACY disables experimental initial waiting; VIRTUAL_LIMBO needs LimboAPI.
+# CONFIGURATION requires Minecraft 1.20.2+ and a compatible Velocity runtime.
+# Experimental; validated initially on Velocity 4.3.1 / NeoForge 1.21.1.
+# Server switches are unchanged. Restart after changing holding settings.
+initialHolding:
+  defaultMode: INHERIT
+  serverOverrides: {}
+  # serverOverrides:
+  #   modded: CONFIGURATION
+
+# Experimental MCAM power coordination settings.
+# Keep disabled until admission handling, reconciliation and deployment validation are complete.
+# Authentication is read from VPP_COORDINATOR_SECRET, not from this file.
+# Use a trusted private transport; never expose the coordinator publicly.
+# Map Velocity server names to full Pterodactyl server UUIDs, not short identifiers.
+# Restart the proxy after changing these settings.
+powerCoordinator:
+  enabled: false
+  url: ""
+  serverUuids: {}
+  # Example mapping (replace the example UUID with the verified panel UUID):
+  # serverUuids:
+  #   survival: "12345678-1234-1234-1234-123456789abc"
+
 # Multi-lobby/limbo balancer settings
 lobbyBalancer:
   # Enable the built-in balancer logic provided by VPP. If you plan to use an external addon that registers a RoutingProvider,
@@ -310,7 +346,7 @@ lobbyBalancer:
   # default = 300
   scaleDownIdleSeconds: 300
 
-  # When a target server is starting, send players to a limbo (if available) and auto-queue them.
+  # Physical holding only: when a target server is starting, send players to a limbo (if available) and auto-queue them.
   # Falls back to a configured lobby when no limbo is reachable.
   # If false, players will stay on their current server (or be disconnected if coming from proxy) while queued.
   # default = true when lobbyBalancer.limbos is non-empty; otherwise false

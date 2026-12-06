@@ -4,6 +4,7 @@
 package de.tubyoub.velocitypteropower.manager;
 
 import de.tubyoub.velocitypteropower.model.PteroServerInfo;
+import de.tubyoub.velocitypteropower.service.PowerCoordinatorSettings;
 import de.tubyoub.velocitypteropower.VelocityPteroPower;
 import de.tubyoub.velocitypteropower.http.PanelType;
 import dev.dejvokep.boostedyaml.YamlDocument;
@@ -117,6 +118,68 @@ public class ConfigurationManager {
     private int balancerStartFailureFallbackSeconds;
     private int balancerStartFailureCooldownSeconds;
     private boolean sendToLimboOnStart;
+    private volatile PowerCoordinatorSettings powerCoordinatorSettings = PowerCoordinatorSettings.disabled();
+
+    public PowerCoordinatorSettings getPowerCoordinatorSettings() {
+        return powerCoordinatorSettings;
+    }
+
+    public enum InitialHoldingMode { INHERIT, LEGACY, VIRTUAL_LIMBO, CONFIGURATION }
+
+    private record InitialHoldingSettings(InitialHoldingMode defaultMode,
+                                          Map<String, InitialHoldingMode> overrides) {}
+    private volatile InitialHoldingSettings initialHoldingSettings =
+            new InitialHoldingSettings(InitialHoldingMode.INHERIT, Map.of());
+
+    public InitialHoldingMode getInitialHoldingMode(String serverName) {
+        var settings = initialHoldingSettings;
+        return settings.overrides().getOrDefault(serverName.toLowerCase(Locale.ROOT), settings.defaultMode());
+    }
+
+    public boolean hasExplicitInitialHolding() {
+        var settings = initialHoldingSettings;
+        return settings.defaultMode() == InitialHoldingMode.CONFIGURATION
+                || settings.defaultMode() == InitialHoldingMode.VIRTUAL_LIMBO
+                || settings.overrides().containsValue(InitialHoldingMode.CONFIGURATION)
+                || settings.overrides().containsValue(InitialHoldingMode.VIRTUAL_LIMBO);
+    }
+
+    private InitialHoldingMode parseInitialHoldingMode(String value) {
+        try {
+            return InitialHoldingMode.valueOf(value.trim().toUpperCase(Locale.ROOT));
+        } catch (RuntimeException invalid) {
+            logger.warn("Invalid initial holding mode '{}'; using LEGACY.", value);
+            return InitialHoldingMode.LEGACY;
+        }
+    }
+
+    private void loadInitialHoldingSettings() {
+        Section section = config.getSection("initialHolding");
+        if (section == null) {
+            initialHoldingSettings = new InitialHoldingSettings(InitialHoldingMode.INHERIT, Map.of());
+            return;
+        }
+        Map<String, InitialHoldingMode> modes = new HashMap<>();
+        Section overrides = section.getSection("serverOverrides");
+        if (overrides != null) {
+            for (Object key : overrides.getKeys()) {
+                String name = String.valueOf(key);
+                Object value = overrides.get(Route.fromString(name));
+                modes.put(name.toLowerCase(Locale.ROOT), parseInitialHoldingMode(String.valueOf(value)));
+            }
+        }
+        initialHoldingSettings = new InitialHoldingSettings(
+                parseInitialHoldingMode(section.getString("defaultMode", "INHERIT")), Map.copyOf(modes));
+    }
+
+    private boolean virtualLimboEnabled;
+    private boolean virtualLimboInitialLoginEnabled;
+
+    public boolean isVirtualLimboInitialLoginEnabled() {
+        return virtualLimboEnabled && virtualLimboInitialLoginEnabled;
+    }
+
+    public boolean isVirtualLimboEnabled() { return virtualLimboEnabled; }
     private ForcedHostOfflineBehavior forcedHostOfflineBehavior = ForcedHostOfflineBehavior.DISCONNECT;
     private boolean builtinLobbyBalancerEnabled = true;
 
@@ -152,7 +215,8 @@ public class ConfigurationManager {
      * This method loads the configuration from a YAML file.
      * It reads the configuration values and stores them in instance variables.
      */
-    public void loadConfig(){
+    public synchronized void loadConfig(){
+        powerCoordinatorSettings = PowerCoordinatorSettings.invalid();
         try{
             config = YamlDocument.create(new File(this.dataDirectory.toFile(), "config.yml"),
                                 Objects.requireNonNull(getClass().getResourceAsStream("/config.yml")),
@@ -253,6 +317,45 @@ public class ConfigurationManager {
             }
 
             // Lobby/Limbo balancer section (all optional, sensible defaults)
+            try {
+                Object rawCoordinator = config.get("powerCoordinator");
+                if (rawCoordinator == null && !config.contains("powerCoordinator")) {
+                    powerCoordinatorSettings = PowerCoordinatorSettings.disabled();
+                } else if (!(rawCoordinator instanceof Section coordinator)) {
+                    throw new IllegalArgumentException("Invalid coordinator section");
+                } else {
+                    Object enabled = coordinator.get("enabled");
+                    if (!(enabled instanceof Boolean)) {
+                        throw new IllegalArgumentException("Invalid coordinator enabled flag");
+                    }
+                    if (Boolean.FALSE.equals(enabled)) {
+                        powerCoordinatorSettings = PowerCoordinatorSettings.disabled();
+                    } else {
+                        Map<String, String> mapping = new HashMap<>();
+                        Section aliases = coordinator.getSection("serverUuids");
+                        if (aliases != null) {
+                            for (Object key : aliases.getKeys()) {
+                                String alias = String.valueOf(key);
+                                Object value = aliases.get(Route.fromString(alias));
+                                if (!(value instanceof String uuid)) {
+                                    throw new IllegalArgumentException("Coordinator UUID must be a string");
+                                }
+                                mapping.put(alias, uuid);
+                            }
+                        }
+                        powerCoordinatorSettings = PowerCoordinatorSettings.enabled(
+                                coordinator.getString("url", ""),
+                                System.getenv("VPP_COORDINATOR_SECRET"), mapping);
+                    }
+                }
+            } catch (RuntimeException invalidCoordinator) {
+                powerCoordinatorSettings = PowerCoordinatorSettings.invalid();
+                logger.error("Invalid powerCoordinator configuration; coordination unavailable.");
+            }
+            Section virtualLimbo = config.getSection("virtualLimbo");
+            virtualLimboEnabled = virtualLimbo != null && virtualLimbo.getBoolean("enabled", false);
+            virtualLimboInitialLoginEnabled = virtualLimbo != null && virtualLimbo.getBoolean("initialLoginEnabled", false);
+            loadInitialHoldingSettings();
             Section lb = config.getSection("lobbyBalancer");
             if (lb != null) {
                 balancerLobbies = lb.getStringList("lobbies");

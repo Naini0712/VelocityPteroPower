@@ -127,6 +127,7 @@ class PlayerConnectionScenariosTest {
         when(plugin.getPlayerCooldowns()).thenReturn(new ConcurrentHashMap<>());
         when(plugin.getStartInitiators()).thenReturn(new ConcurrentHashMap<>());
         when(plugin.getStartingServersSince()).thenReturn(new ConcurrentHashMap<>());
+        when(plugin.getStartingServerGenerations()).thenReturn(new ConcurrentHashMap<>());
         when(plugin.getWhitelistManager()).thenReturn(whitelist);
         when(plugin.getServerLifecycleManager()).thenReturn(lifecycle);
         when(plugin.getLobbyBalancerManager()).thenReturn(balancer);
@@ -173,6 +174,65 @@ class PlayerConnectionScenariosTest {
 
     private PlayerConnectionHandler handler() {
         return new PlayerConnectionHandler(proxy, plugin);
+    }
+
+    private void assertInitialRejection(PlayerConnectionHandler h, MessageKey key) {
+        Player alice = player("Alice");
+        ServerPreConnectEvent ev = switchTo(alice, survival, null);
+        h.onServerPreConnect(ev);
+        assertThat(ev.getResult().isAllowed()).isFalse();
+        assertThat(sentKeys).contains(key);
+        verify(alice).disconnect(Component.text("msg"));
+        verify(alice, never()).sendMessage(any(Component.class));
+        verify(api, never()).powerServer(anyString(), any());
+        assertThat(waiting).doesNotContainKey("survival");
+    }
+
+    @Test
+    void initialMaintenanceRejectionDisconnectsWithReason() {
+        var maint = mock(de.tubyoub.velocitypteropower.service.MaintenanceCoordinator.class);
+        when(maint.evaluate(any(Player.class), eq("survival"))).thenReturn(
+                de.tubyoub.vpp.api.maintenance.MaintenanceDecision.block("test", "maintenance"));
+        when(plugin.getMaintenanceCoordinator()).thenReturn(maint);
+        when(balancer.pickLimbo()).thenReturn(Optional.empty());
+        assertInitialRejection(handler(), MessageKey.CONNECT_MAINTENANCE_BLOCKED);
+    }
+
+    @Test
+    void initialPasswordRejectionDisconnectsWithReason() {
+        var passwords = mock(de.tubyoub.velocitypteropower.service.StartPasswordService.class);
+        when(passwords.requiresPassword("survival")).thenReturn(true);
+        when(plugin.getStartPasswordService()).thenReturn(passwords);
+        assertInitialRejection(handler(), MessageKey.CONNECT_PASSWORD_REQUIRED);
+    }
+
+    @Test
+    void initialRateLimitRejectionDisconnectsWithReason() {
+        when(rateLimit.canMakeRequest()).thenReturn(false);
+        assertInitialRejection(handler(), MessageKey.CONNECT_ERROR_RATE_LIMITED);
+    }
+
+    @Test
+    void initialCapacityRejectionDisconnectsWithReason() {
+        capFull(2);
+        when(config.isQueueWhenMaxOnline()).thenReturn(false);
+        assertInitialRejection(handler(), MessageKey.CONNECT_MAX_ONLINE_REACHED);
+    }
+
+    @Test
+    void maintenanceSwitchRejectionKeepsExistingConnection() {
+        var maint = mock(de.tubyoub.velocitypteropower.service.MaintenanceCoordinator.class);
+        when(maint.evaluate(any(Player.class), eq("survival"))).thenReturn(
+                de.tubyoub.vpp.api.maintenance.MaintenanceDecision.block("test", "maintenance"));
+        when(plugin.getMaintenanceCoordinator()).thenReturn(maint);
+        when(balancer.pickLimbo()).thenReturn(Optional.empty());
+        Player alice = player("Alice");
+        ServerPreConnectEvent ev = switchTo(alice, survival, lobby);
+        handler().onServerPreConnect(ev);
+        assertThat(ev.getResult().isAllowed()).isFalse();
+        verify(alice).sendMessage(Component.text("msg"));
+        verify(alice, never()).disconnect(any(Component.class));
+        verify(api, never()).powerServer(anyString(), any());
     }
 
     // ---------------------------------------------------------------- caps
@@ -621,6 +681,485 @@ class PlayerConnectionScenariosTest {
         when(maint.isBlocked(alice, "survival")).thenReturn(false);
         when(plugin.getWhitelistManager().isPlayerWhitelisted("survival", "Alice")).thenReturn(false);
         handler().tryResumePersistentQueue(alice);
+        assertThat(waiting).doesNotContainKey("survival");
+    }
+
+    @Test
+    void obsoleteIdleCheckDoesNotStopReplacementStartup() {
+        when(config.getIdleStartShutdownTime()).thenReturn(45);
+        when(config.isSendToLimboOnStart()).thenReturn(false);
+        handler().onServerPreConnect(switchTo(player("Alice"), survival, lobby));
+        Task idleCheck = tasks.stream().filter(t -> t.delaySeconds() == 45).findFirst().orElseThrow();
+        UUID replacement = UUID.randomUUID();
+        plugin.getStartingServerGenerations().put("survival", replacement);
+        waiting.clear();
+        when(api.isServerOnline("survival", "srv-survival")).thenReturn(true);
+        when(api.isServerEmpty("survival")).thenReturn(true);
+
+        idleCheck.runnable().run();
+
+        verify(api, never()).powerServer("srv-survival", PowerSignal.STOP);
+        assertThat(starting).contains("survival");
+        assertThat(plugin.getStartingServerGenerations()).containsEntry("survival", replacement);
+    }
+
+    @Test
+    void onlineResponseCannotReleaseStartupClaimedDuringPanelQuery() {
+        UUID replacement = UUID.randomUUID();
+        when(api.isServerOnline("survival", "srv-survival")).thenAnswer(inv -> {
+            starting.add("survival");
+            plugin.getStartingServerGenerations().put("survival", replacement);
+            return true;
+        });
+        ServerPreConnectEvent event = switchTo(player("Alice"), survival, lobby);
+
+        handler().onServerPreConnect(event);
+
+        assertThat(event.getResult().isAllowed()).isFalse();
+        assertThat(starting).contains("survival");
+        assertThat(plugin.getStartingServerGenerations()).containsEntry("survival", replacement);
+        verify(api, never()).powerServer("srv-survival", PowerSignal.START);
+    }
+
+    @Test
+    void staleCleanupForOneServerPreservesPersistentQueueForAnotherServer() throws Exception {
+        Player alice = player("Alice");
+        UUID playerId = alice.getUniqueId();
+        waiting.put("survival", ConcurrentHashMap.newKeySet());
+        waiting.put("creative", ConcurrentHashMap.newKeySet());
+        waiting.get("survival").add(playerId);
+        waiting.get("creative").add(playerId);
+        de.tubyoub.velocitypteropower.service.PersistentQueueService queue =
+                mock(de.tubyoub.velocitypteropower.service.PersistentQueueService.class);
+        when(queue.get(playerId)).thenReturn(
+                new de.tubyoub.velocitypteropower.service.PersistentQueueService.QueueEntry(
+                        "creative", System.currentTimeMillis()));
+        when(plugin.getPersistentQueueService()).thenReturn(queue);
+
+        Method remove = PlayerConnectionHandler.class.getDeclaredMethod(
+                "removeWaitingPlayer", UUID.class, String.class);
+        remove.setAccessible(true);
+        remove.invoke(handler(), playerId, "survival");
+
+        assertThat(waiting).doesNotContainKey("survival");
+        assertThat(waiting.get("creative")).contains(playerId);
+        verify(queue, never()).clear(playerId);
+    }
+
+    @Test
+    void cleanupForMatchingServerClearsItsPersistentQueue() throws Exception {
+        Player alice = player("Alice");
+        UUID playerId = alice.getUniqueId();
+        waiting.put("survival", ConcurrentHashMap.newKeySet());
+        waiting.get("survival").add(playerId);
+        de.tubyoub.velocitypteropower.service.PersistentQueueService queue =
+                mock(de.tubyoub.velocitypteropower.service.PersistentQueueService.class);
+        when(queue.get(playerId)).thenReturn(
+                new de.tubyoub.velocitypteropower.service.PersistentQueueService.QueueEntry(
+                        "survival", System.currentTimeMillis()));
+        when(plugin.getPersistentQueueService()).thenReturn(queue);
+
+        Method remove = PlayerConnectionHandler.class.getDeclaredMethod(
+                "removeWaitingPlayer", UUID.class, String.class);
+        remove.setAccessible(true);
+        remove.invoke(handler(), playerId, "survival");
+
+        assertThat(waiting).doesNotContainKey("survival");
+        verify(queue).clear(playerId);
+    }
+
+    @Test
+    void queuedTransferRechecksWhitelistBeforeDispatch() throws Exception {
+        Player alice = player("Alice");
+        waiting.put("survival", ConcurrentHashMap.newKeySet());
+        waiting.get("survival").add(alice.getUniqueId());
+        when(plugin.getWhitelistManager().isPlayerWhitelisted("survival", "Alice")).thenReturn(false);
+
+        Method connect = PlayerConnectionHandler.class.getDeclaredMethod(
+                "connectPlayerToServer", Player.class, String.class, boolean.class);
+        connect.setAccessible(true);
+        connect.invoke(handler(), alice, "survival", true);
+
+        verify(alice, never()).createConnectionRequest(any(RegisteredServer.class));
+        assertThat(waiting).doesNotContainKey("survival");
+        assertThat(sentKeys).contains(MessageKey.CONNECT_NOT_WHITELISTED);
+    }
+
+    @Test
+    void queuedTransferRechecksMaintenanceBeforeDispatch() throws Exception {
+        Player alice = player("Alice");
+        waiting.put("survival", ConcurrentHashMap.newKeySet());
+        waiting.get("survival").add(alice.getUniqueId());
+        var maintenance = mock(de.tubyoub.velocitypteropower.service.MaintenanceCoordinator.class);
+        when(maintenance.isBlocked(alice, "survival")).thenReturn(true);
+        when(plugin.getMaintenanceCoordinator()).thenReturn(maintenance);
+
+        Method connect = PlayerConnectionHandler.class.getDeclaredMethod(
+                "connectPlayerToServer", Player.class, String.class, boolean.class);
+        connect.setAccessible(true);
+        connect.invoke(handler(), alice, "survival", true);
+
+        verify(alice, never()).createConnectionRequest(any(RegisteredServer.class));
+        assertThat(waiting).doesNotContainKey("survival");
+        assertThat(sentKeys).contains(MessageKey.CONNECT_MAINTENANCE_BLOCKED);
+    }
+
+    @Test
+    void initialVirtualHoldingRequiresPostLoginAndCorrectProtocolState() throws Exception {
+        when(config.isVirtualLimboInitialLoginEnabled()).thenReturn(true);
+        Player alice = player("Alice");
+        when(alice.getProtocolVersion()).thenReturn(
+                com.velocitypowered.api.network.ProtocolVersion.MINECRAFT_1_20_2);
+        when(alice.getProtocolState()).thenReturn(
+                com.velocitypowered.api.network.ProtocolState.CONFIGURATION);
+        PlayerConnectionHandler connectionHandler = handler();
+        connectionHandler.setVirtualLimboCoordinator(
+                mock(de.tubyoub.velocitypteropower.service.VirtualLimboCoordinator.class));
+        Method eligible = PlayerConnectionHandler.class.getDeclaredMethod(
+                "isInitialVirtualHoldingEligible", ServerPreConnectEvent.class, Player.class);
+        eligible.setAccessible(true);
+        ServerPreConnectEvent event = switchTo(alice, survival, null);
+
+        // A pre-login connection must never enter the virtual world.
+        assertThat((boolean) eligible.invoke(connectionHandler, event, alice)).isFalse();
+
+        var login = mock(com.velocitypowered.api.event.connection.PostLoginEvent.class);
+        when(login.getPlayer()).thenReturn(alice);
+        connectionHandler.onVirtualPostLogin(login);
+        assertThat((boolean) eligible.invoke(connectionHandler, event, alice)).isTrue();
+
+        // Modern clients must still be in CONFIGURATION during initial admission.
+        when(alice.getProtocolState()).thenReturn(
+                com.velocitypowered.api.network.ProtocolState.PLAY);
+        assertThat((boolean) eligible.invoke(connectionHandler, event, alice)).isFalse();
+
+        // An earlier plugin's denial must not be overridden by virtual waiting.
+        when(alice.getProtocolState()).thenReturn(
+                com.velocitypowered.api.network.ProtocolState.CONFIGURATION);
+        event.setResult(ServerPreConnectEvent.ServerResult.denied());
+        assertThat((boolean) eligible.invoke(connectionHandler, event, alice)).isFalse();
+    }
+
+    @Test
+    void initialCapacityQueueUsesVirtualHoldingAndStartsOnlyWhenSlotFrees() {
+        capFull(2);
+        when(config.isQueueWhenMaxOnline()).thenReturn(true);
+        when(config.isVirtualLimboInitialLoginEnabled()).thenReturn(true);
+        when(config.isVirtualLimboEnabled()).thenReturn(true);
+        Player alice = player("Alice");
+        when(alice.getProtocolVersion()).thenReturn(
+                com.velocitypowered.api.network.ProtocolVersion.MINECRAFT_1_20_2);
+        when(alice.getProtocolState()).thenReturn(
+                com.velocitypowered.api.network.ProtocolState.CONFIGURATION);
+        var gateway = mock(de.tubyoub.velocitypteropower.service.VirtualLimboGateway.class);
+        var handle = mock(de.tubyoub.velocitypteropower.service.VirtualLimboGateway.Session.class);
+        doAnswer(inv -> {
+            de.tubyoub.velocitypteropower.service.VirtualLimboGateway.EntryListener listener = inv.getArgument(1);
+            listener.onReady(handle);
+            return null;
+        }).when(gateway).enter(eq(alice), any());
+        var coordinator = new de.tubyoub.velocitypteropower.service.VirtualLimboCoordinator(gateway);
+        var h = handler();
+        h.setVirtualLimboCoordinator(coordinator);
+        var login = mock(com.velocitypowered.api.event.connection.PostLoginEvent.class);
+        when(login.getPlayer()).thenReturn(alice);
+        h.onVirtualPostLogin(login);
+        var event = switchTo(alice, survival, null);
+        h.onServerPreConnect(event);
+
+        assertThat(event.getResult().isAllowed()).isFalse();
+        assertThat(coordinator.find(alice)).isPresent();
+        assertThat(waiting.get("survival")).contains(alice.getUniqueId());
+        assertThat(sentKeys).contains(MessageKey.CONNECT_CAPACITY_QUEUED);
+        verify(alice, never()).disconnect(any(Component.class));
+        verify(api, never()).powerServer(anyString(), any());
+
+        Task firstCheck = tasks.stream().filter(t -> t.delaySeconds() == 3).findFirst().orElseThrow();
+        firstCheck.runnable().run();
+        assertThat(waiting.get("survival")).contains(alice.getUniqueId());
+        verify(api, never()).powerServer(anyString(), any());
+
+        when(lifecycle.countOnlineServersExcluding(anySet())).thenReturn(1);
+        Task nextCheck = tasks.stream().filter(t -> t.delaySeconds() == 2).findFirst().orElseThrow();
+        nextCheck.runnable().run();
+        verify(api, times(1)).powerServer("srv-survival", PowerSignal.START);
+        assertThat(starting).contains("survival");
+        nextCheck.runnable().run();
+        verify(api, times(1)).powerServer("srv-survival", PowerSignal.START);
+    }
+
+    @Test
+    void concurrentInitialJoinsClaimOnlyOneColdStart() {
+        // Both players arrive without a previous backend while the target is offline.
+        // The second join must observe the existing start claim rather than
+        // sending another panel START signal.
+        Player alice = player("Alice");
+        Player bob = player("Bob");
+        ServerPreConnectEvent first = switchTo(alice, survival, null);
+        ServerPreConnectEvent second = switchTo(bob, survival, null);
+
+        PlayerConnectionHandler connectionHandler = handler();
+        connectionHandler.onServerPreConnect(first);
+        connectionHandler.onServerPreConnect(second);
+
+        assertThat(starting).contains("survival");
+        verify(api, atMostOnce()).powerServer("srv-survival", PowerSignal.START);
+        assertThat(plugin.getStartingServerGenerations()).containsKey("survival");
+    }
+
+    @Test
+    void virtualTransferTimeoutReleasesWaiterWithoutFalseSuccess() throws Exception {
+        Player alice = player("Alice");
+        var gateway = mock(de.tubyoub.velocitypteropower.service.VirtualLimboGateway.class);
+        var handle = mock(de.tubyoub.velocitypteropower.service.VirtualLimboGateway.Session.class);
+        doAnswer(inv -> {
+            de.tubyoub.velocitypteropower.service.VirtualLimboGateway.EntryListener listener = inv.getArgument(1);
+            listener.onReady(handle);
+            return null;
+        }).when(gateway).enter(eq(alice), any());
+        var coordinator = new de.tubyoub.velocitypteropower.service.VirtualLimboCoordinator(gateway);
+        assertThat(coordinator.enter(alice, "survival", failure -> {
+            throw new AssertionError(failure);
+        })).isTrue();
+        var ticket = coordinator.find(alice).orElseThrow().ticket();
+        waiting.put("survival", ConcurrentHashMap.newKeySet());
+        waiting.get("survival").add(alice.getUniqueId());
+        var connectionHandler = handler();
+        connectionHandler.setVirtualLimboCoordinator(coordinator);
+        Method connect = PlayerConnectionHandler.class.getDeclaredMethod(
+                "connectPlayerToServer", Player.class, String.class, boolean.class);
+        connect.setAccessible(true);
+        connect.invoke(connectionHandler, alice, "survival", true);
+        verify(handle).transfer(survival);
+        assertThat(coordinator.find(alice)).isPresent();
+        verify(alice, never()).disconnect(any(Component.class));
+        Task timeout = tasks.stream().filter(t -> t.delaySeconds() == 60).findFirst().orElseThrow();
+        timeout.runnable().run();
+        assertThat(coordinator.find(alice)).isEmpty();
+        assertThat(waiting).doesNotContainKey("survival");
+        assertThat(coordinator.confirm(ticket, "survival")).isFalse();
+        verify(alice).disconnect(any(Component.class));
+        verify(alice, never()).createConnectionRequest(any(RegisteredServer.class));
+        timeout.runnable().run();
+        verify(alice, times(1)).disconnect(any(Component.class));
+    }
+
+    @Test
+    void stalePlayerCannotDispatchQueuedTransfer() throws Exception {
+        Player old = player("Alice");
+        Player replacement = player("Alice");
+        waiting.put("survival", ConcurrentHashMap.newKeySet());
+        waiting.get("survival").add(replacement.getUniqueId());
+
+        Method connect = PlayerConnectionHandler.class.getDeclaredMethod(
+                "connectPlayerToServer", Player.class, String.class, boolean.class);
+        connect.setAccessible(true);
+        connect.invoke(handler(), old, "survival", true);
+
+        verify(old, never()).createConnectionRequest(any(RegisteredServer.class));
+        assertThat(waiting.get("survival")).contains(replacement.getUniqueId());
+    }
+
+    private PlayerConnectionHandler configurationHandler() {
+        when(config.hasExplicitInitialHolding()).thenReturn(true);
+        when(config.getInitialHoldingMode("survival")).thenReturn(
+                ConfigurationManager.InitialHoldingMode.CONFIGURATION);
+        var gateway = mock(de.tubyoub.velocitypteropower.service.ConfigurationHoldingGateway.class);
+        var loop = mock(java.util.concurrent.ScheduledExecutorService.class);
+        when(gateway.open(any(Player.class))).thenReturn(
+                new de.tubyoub.velocitypteropower.service.ConfigurationHoldingGateway.Transport(loop, () -> {}));
+        return new PlayerConnectionHandler(proxy, plugin, null, config.getPowerCoordinatorSettings(), gateway);
+    }
+
+    private Player configurationPlayer(PlayerConnectionHandler h, String name) {
+        Player p = player(name);
+        when(p.getProtocolVersion()).thenReturn(com.velocitypowered.api.network.ProtocolVersion.MINECRAFT_1_20_2);
+        when(p.getProtocolState()).thenReturn(com.velocitypowered.api.network.ProtocolState.CONFIGURATION);
+        var login = mock(com.velocitypowered.api.event.connection.PostLoginEvent.class);
+        when(login.getPlayer()).thenReturn(p);
+        h.onVirtualPostLogin(login);
+        return p;
+    }
+
+    private void runWatcher(long seconds) {
+        Task next = tasks.stream().filter(t -> t.delaySeconds() == seconds).findFirst().orElseThrow();
+        tasks.remove(next);
+        next.runnable().run();
+    }
+
+    @Test void configurationColdStartResumesOriginalEventWithoutSecondConnection() {
+        var h = configurationHandler();
+        var p = configurationPlayer(h, "Alice");
+        var event = switchTo(p, survival, null);
+        var continuation = mock(com.velocitypowered.api.event.Continuation.class);
+        var task = h.onServerPreConnectEvent(event);
+        assertThat(task).isNotNull();
+        task.execute(continuation);
+        assertThat(waiting.get("survival")).contains(p.getUniqueId());
+        verify(api, times(1)).powerServer("srv-survival", PowerSignal.START);
+        verifyNoInteractions(continuation);
+        when(api.isServerOnline("survival", "srv-survival")).thenReturn(true);
+        runWatcher(3);
+        assertThat(event.getResult().isAllowed()).isTrue();
+        assertThat(waiting).doesNotContainKey("survival");
+        verify(continuation).resume();
+        verify(p, never()).createConnectionRequest(any(RegisteredServer.class));
+        verify(p, never()).disconnect(any(Component.class));
+        assertThat(h.isSafeToIdleStop("survival")).isFalse();
+    }
+
+    @Test void configurationCapacityWaitStartsOnlyAfterSlotFrees() {
+        var h = configurationHandler();
+        capFull(2);
+        when(config.isQueueWhenMaxOnline()).thenReturn(true);
+        var p = configurationPlayer(h, "Alice");
+        var event = switchTo(p, survival, null);
+        var continuation = mock(com.velocitypowered.api.event.Continuation.class);
+        h.onServerPreConnectEvent(event).execute(continuation);
+        runWatcher(3);
+        assertThat(waiting.get("survival")).contains(p.getUniqueId());
+        verify(api, never()).powerServer(anyString(), any());
+        verifyNoInteractions(continuation);
+        when(lifecycle.countOnlineServersExcluding(anySet())).thenReturn(1);
+        runWatcher(2);
+        verify(api, times(1)).powerServer("srv-survival", PowerSignal.START);
+        when(api.isServerOnline("survival", "srv-survival")).thenReturn(true);
+        runWatcher(2);
+        verify(continuation).resume();
+        assertThat(event.getResult().isAllowed()).isTrue();
+        verify(p, never()).createConnectionRequest(any(RegisteredServer.class));
+    }
+
+    @Test void configurationWaitRechecksWhitelistBeforeResume() {
+        var h = configurationHandler();
+        var p = configurationPlayer(h, "Alice");
+        var event = switchTo(p, survival, null);
+        var continuation = mock(com.velocitypowered.api.event.Continuation.class);
+        h.onServerPreConnectEvent(event).execute(continuation);
+        when(plugin.getWhitelistManager().isPlayerWhitelisted("survival", "Alice")).thenReturn(false);
+        when(api.isServerOnline("survival", "srv-survival")).thenReturn(true);
+        runWatcher(3);
+        assertThat(event.getResult().isAllowed()).isFalse();
+        verify(continuation).resume();
+        verify(p).disconnect(any(Component.class));
+        verify(p, never()).createConnectionRequest(any(RegisteredServer.class));
+        assertThat(waiting).doesNotContainKey("survival");
+    }
+
+    @Test void configurationSharedTimeoutDeniesOriginalEvent() throws Exception {
+        when(config.getStartupTimeoutPolicy()).thenReturn(ConfigurationManager.StartupTimeoutPolicy.CANCEL);
+        var h = configurationHandler();
+        var p = configurationPlayer(h, "Alice");
+        var event = switchTo(p, survival, null);
+        var continuation = mock(com.velocitypowered.api.event.Continuation.class);
+        h.onServerPreConnectEvent(event).execute(continuation);
+        var timeout = PlayerConnectionHandler.class.getDeclaredMethod("handleStartupTimeout", String.class, Set.class);
+        timeout.setAccessible(true);
+        timeout.invoke(h, "survival", waiting.get("survival"));
+        verify(continuation).resume();
+        verify(p).disconnect(any(Component.class));
+        assertThat(event.getResult().isAllowed()).isFalse();
+        assertThat(waiting).doesNotContainKey("survival");
+        assertThat(starting).doesNotContain("survival");
+        assertThat(plugin.getStartingServerGenerations()).doesNotContainKey("survival");
+    }
+
+    @Test void configurationKeepStartingTimeoutRetainsStartClaim() throws Exception {
+        when(config.getStartupTimeoutPolicy()).thenReturn(ConfigurationManager.StartupTimeoutPolicy.KEEP_STARTING);
+        var h = configurationHandler();
+        var p = configurationPlayer(h, "Alice");
+        var event = switchTo(p, survival, null);
+        var continuation = mock(com.velocitypowered.api.event.Continuation.class);
+        h.onServerPreConnectEvent(event).execute(continuation);
+        var timeout = PlayerConnectionHandler.class.getDeclaredMethod("handleStartupTimeout", String.class, Set.class);
+        timeout.setAccessible(true);
+        timeout.invoke(h, "survival", waiting.get("survival"));
+        verify(continuation).resume();
+        verify(p).disconnect(any(Component.class));
+        assertThat(event.getResult().isAllowed()).isFalse();
+        assertThat(waiting).doesNotContainKey("survival");
+        assertThat(starting).contains("survival");
+        assertThat(plugin.getStartingServerGenerations()).containsKey("survival");
+    }
+
+    @Test void configurationDisconnectThenReconnectKeepsSingleColdStart() {
+        var h = configurationHandler();
+        var old = configurationPlayer(h, "Alice");
+        var first = switchTo(old, survival, null);
+        var oldContinuation = mock(com.velocitypowered.api.event.Continuation.class);
+        h.onServerPreConnectEvent(first).execute(oldContinuation);
+        var quit = mock(com.velocitypowered.api.event.connection.DisconnectEvent.class);
+        when(quit.getPlayer()).thenReturn(old);
+        when(old.isActive()).thenReturn(false);
+        h.onVirtualDisconnect(quit);
+        verify(oldContinuation).resume();
+        assertThat(first.getResult().isAllowed()).isFalse();
+        assertThat(waiting).doesNotContainKey("survival");
+        var replacement = configurationPlayer(h, "Alice");
+        var next = switchTo(replacement, survival, null);
+        var nextContinuation = mock(com.velocitypowered.api.event.Continuation.class);
+        h.onServerPreConnectEvent(next).execute(nextContinuation);
+        h.onVirtualDisconnect(quit); // late old disconnect must not cancel replacement
+        verifyNoInteractions(nextContinuation);
+        when(api.isServerOnline("survival", "srv-survival")).thenReturn(true);
+        runWatcher(3);
+        verify(nextContinuation).resume();
+        assertThat(next.getResult().isAllowed()).isTrue();
+        verify(api, times(1)).powerServer("srv-survival", PowerSignal.START);
+        verify(oldContinuation, times(1)).resume();
+    }
+
+    @Test void configurationModeHonorsPriorDenyAndReroute() {
+        var h = configurationHandler();
+        var p = configurationPlayer(h, "Alice");
+        var denied = switchTo(p, survival, null);
+        denied.setResult(ServerPreConnectEvent.ServerResult.denied());
+        assertThat(h.onServerPreConnectEvent(denied)).isNull();
+        assertThat(denied.getResult().isAllowed()).isFalse();
+        var redirected = switchTo(p, survival, null);
+        redirected.setResult(ServerPreConnectEvent.ServerResult.allowed(limbo));
+        assertThat(h.onServerPreConnectEvent(redirected)).isNull();
+        assertThat(redirected.getResult().getServer()).contains(limbo);
+        verify(api, never()).powerServer(anyString(), any());
+        assertThat(waiting).isEmpty();
+    }
+
+    @Test void configurationModeOnlineBackendUsesNormalConnection() {
+        var h = configurationHandler();
+        var p = configurationPlayer(h, "Alice");
+        when(api.isServerOnline("survival", "srv-survival")).thenReturn(true);
+        var event = switchTo(p, survival, null);
+        assertThat(h.onServerPreConnectEvent(event)).isNull();
+        assertThat(event.getResult().isAllowed()).isTrue();
+        assertThat(waiting).isEmpty();
+        verify(api, never()).powerServer(anyString(), any());
+    }
+
+    @Test void configurationModeUnsupportedStateDoesNotStartBackend() {
+        var h = configurationHandler();
+        var p = configurationPlayer(h, "Alice");
+        when(p.getProtocolState()).thenReturn(com.velocitypowered.api.network.ProtocolState.PLAY);
+        var event = switchTo(p, survival, null);
+        assertThat(h.onServerPreConnectEvent(event)).isNull();
+        assertThat(event.getResult().isAllowed()).isFalse();
+        verify(api, never()).powerServer(anyString(), any());
+        verify(p).disconnect(any(Component.class));
+    }
+
+    @Test void configurationTwoWaitersShareOneColdStart() {
+        var h = configurationHandler();
+        var alice = configurationPlayer(h, "Alice");
+        var bob = configurationPlayer(h, "Bob");
+        var a = mock(com.velocitypowered.api.event.Continuation.class);
+        var b = mock(com.velocitypowered.api.event.Continuation.class);
+        h.onServerPreConnectEvent(switchTo(alice, survival, null)).execute(a);
+        h.onServerPreConnectEvent(switchTo(bob, survival, null)).execute(b);
+        assertThat(waiting.get("survival")).containsExactlyInAnyOrder(alice.getUniqueId(), bob.getUniqueId());
+        verify(api, times(1)).powerServer("srv-survival", PowerSignal.START);
+        when(api.isServerOnline("survival", "srv-survival")).thenReturn(true);
+        runWatcher(3);
+        verify(a).resume();
+        verify(b).resume();
         assertThat(waiting).doesNotContainKey("survival");
     }
 }

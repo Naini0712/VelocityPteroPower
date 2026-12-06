@@ -34,10 +34,12 @@ public class ServerSwitchListener {
   @Subscribe
   public void onDisconnect(DisconnectEvent event) {
     Player player = event.getPlayer();
+    Player registered = plugin.getProxyServer().getPlayer(player.getUniqueId()).orElse(null);
+    if (registered != null && registered != player) return;
     // Cancel any pending auto-connect retries for this player
     try {
       if (plugin.getPlayerConnectionHandler() != null) {
-        plugin.getPlayerConnectionHandler().cancelPendingConnect(player.getUniqueId());
+        plugin.getPlayerConnectionHandler().cancelPendingConnect(player);
       }
     } catch (Exception ignored) {}
     try {
